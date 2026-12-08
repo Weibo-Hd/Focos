@@ -182,6 +182,7 @@ impl Filesystem for SysFs {
             ino,
             kind,
             mode,
+            rdev: 0,
             uid: 0,
             gid: 0,
             nlink: if node == 0 { 2 } else { 1 },

@@ -47,6 +47,24 @@ impl ConsoleIo for NullConsole {
     }
 }
 
+/// 字符设备号，按 glibc 的 `gnu_dev_makedev` 编码：`(major & 0xfff) << 8 | (minor & 0xff)`。
+/// glibc 的 `daemon()` 会打开 `/dev/null` 再 `fstat` 比对 `st_rdev == makedev(1, 3)`，
+/// 对不上就返回 `ENODEV`，所以这里必须给真实设备号。
+fn dev_rdev(ino: u64) -> u64 {
+    const fn make(major: u64, minor: u64) -> u64 {
+        ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & !0xff) << 12)
+    }
+    match ino {
+        DEV_NULL_INO => make(1, 3),
+        DEV_ZERO_INO => make(1, 5),
+        DEV_RANDOM_INO => make(1, 8),
+        DEV_URANDOM_INO => make(1, 9),
+        DEV_CONSOLE_INO => make(5, 1),
+        DEV_RTC_INO => make(10, 135),
+        _ => 0,
+    }
+}
+
 /// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty`、`rtc0`/`misc/rtc`、`urandom`/`random` 及注册的块设备节点。
 pub struct DevFs {
     console: Arc<dyn ConsoleIo>,
@@ -96,6 +114,7 @@ impl DevFs {
             ino,
             kind,
             mode,
+            rdev: dev_rdev(ino),
             uid: 0,
             gid: 0,
             nlink: if kind == NodeKind::Directory { 2 } else { 1 },
@@ -590,6 +609,7 @@ impl ProcFs {
             ino,
             kind,
             mode,
+            rdev: 0,
             uid: 0,
             gid: 0,
             nlink: if kind == NodeKind::Directory { 2 } else { 1 },

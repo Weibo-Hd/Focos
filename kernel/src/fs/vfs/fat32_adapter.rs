@@ -43,6 +43,7 @@ impl<D: BlockDevice + Send + 'static> Fat32Filesystem<D> {
             ino: st.ino,
             kind: st.kind,
             mode,
+            rdev: 0,
             uid: 0,
             gid: 0,
             nlink: st.nlink,
