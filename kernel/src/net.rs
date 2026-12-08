@@ -99,10 +99,61 @@ struct PendingConnection {
 }
 
 struct UdpState {
-    handle: SocketHandle,
+    /// 共享接收端点的端口；0 表示还没绑定。
+    port: u16,
+    /// 绑定的地址和端口，`getsockname` 与分发规则都要用。
+    local: Option<(IpAddress, u16)>,
     peer: Option<IpEndpoint>,
+    /// 这个逻辑 socket 自己的有界队列，别的流堵不住它。
+    queue: VecDeque<(Vec<u8>, IpEndpoint)>,
     removed: bool,
 }
+
+/// 一个本地端口上共享的 smoltcp UDP 接收端点。
+///
+/// smoltcp 0.14 的 `udp::Socket` 只按本地端口匹配入站报文，同一端口上开多个 socket
+/// 时数据报会全投给第一个。所以这里每个端口只留一个真正的 socket，收包后由
+/// `dispatch_udp` 按四元组和绑定规则分给各个逻辑 socket。
+struct UdpEndpoint {
+    port: u16,
+    handle: SocketHandle,
+}
+
+static UDP_ENDPOINTS: Mutex<Vec<UdpEndpoint>> = Mutex::new(Vec::new());
+/// 所有 UDP 逻辑 socket，创建时登记；分发时按各自当前端口分组。
+static UDP_SOCKETS: Mutex<Vec<SocketEntry>> = Mutex::new(Vec::new());
+
+/// 同 `ListenerEntry`：单核内核里只是为了让自旋锁装下非 `Send` 的 `Weak`。
+struct SocketEntry(Weak<Socket>);
+unsafe impl Send for SocketEntry {}
+
+/// 找出这个端口上还活着的成员，供分发使用。
+fn udp_members(port: u16) -> Vec<UdpMember> {
+    let registry = UDP_SOCKETS.lock();
+    let mut members = Vec::new();
+    for entry in registry.iter() {
+        let Some(socket) = entry.0.upgrade() else {
+            continue;
+        };
+        let inner = socket.inner.borrow();
+        let Inner::Udp(state) = &*inner else {
+            continue;
+        };
+        if state.port != port || state.removed {
+            continue;
+        }
+        let bound = state.local.map(|(addr, _)| addr);
+        members.push(UdpMember {
+            socket: Rc::downgrade(&socket),
+            peer: state.peer,
+            bound,
+            any_addr: bound.is_none_or(|addr| addr.is_unspecified()),
+        });
+    }
+    members
+}
+/// 每个逻辑 socket 最多攒多少条没被读走的数据报。
+const UDP_QUEUE_DEPTH: usize = 32;
 
 fn ticks() -> u64 {
     #[cfg(target_arch = "riscv64")]
@@ -169,6 +220,8 @@ fn poll_locked(stack: &mut Stack) {
             break;
         }
     }
+    // 每条入站数据报只从这里取一次，再按四元组分给各个逻辑 socket。
+    pump_udp(stack);
     loop {
         if stack
             .iface
@@ -380,11 +433,13 @@ impl Socket {
         }
     }
 
-    fn udp(handle: SocketHandle) -> Self {
+    fn udp() -> Self {
         Self {
             inner: RefCell::new(Inner::Udp(UdpState {
-                handle,
+                port: 0,
+                local: None,
                 peer: None,
+                queue: VecDeque::new(),
                 removed: false,
             })),
         }
@@ -429,12 +484,7 @@ impl Socket {
                 })
                 .unwrap_or(false)
             }
-            Inner::Udp(state) => {
-                let handle = state.handle;
-                drop(inner);
-                with_stack(|stack| Ok(stack.sockets.get_mut::<udp::Socket>(handle).can_recv()))
-                    .unwrap_or(false)
-            }
+            Inner::Udp(state) => !state.queue.is_empty(),
         }
     }
 
@@ -479,6 +529,18 @@ impl Socket {
     }
 
     pub fn read(&self, dst: &mut [u8]) -> Result<usize, isize> {
+        // UDP 直接读自己的队列，不走协议栈。
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Inner::Udp(state) = &mut *inner {
+                let Some((data, _)) = state.queue.pop_front() else {
+                    return Err(EAGAIN);
+                };
+                let n = data.len().min(dst.len());
+                dst[..n].copy_from_slice(&data[..n]);
+                return Ok(n);
+            }
+        }
         let inner = self.inner.borrow();
         match &*inner {
             Inner::Tcp(state) => {
@@ -496,21 +558,23 @@ impl Socket {
                     }
                 })
             }
-            Inner::Udp(state) => {
-                let handle = state.handle;
-                drop(inner);
-                with_stack(|stack| {
-                    match stack.sockets.get_mut::<udp::Socket>(handle).recv_slice(dst) {
-                        Ok((n, _)) => Ok(n),
-                        Err(_) => Err(EAGAIN),
-                    }
-                })
-            }
+            Inner::Udp(_) => Err(EAGAIN),
         }
     }
 
     /// 读一段数据并给出源地址。
     pub fn recv_from(&self, dst: &mut [u8]) -> Result<(usize, Option<IpEndpoint>), isize> {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Inner::Udp(state) = &mut *inner {
+                let Some((data, from)) = state.queue.pop_front() else {
+                    return Err(EAGAIN);
+                };
+                let n = data.len().min(dst.len());
+                dst[..n].copy_from_slice(&data[..n]);
+                return Ok((n, Some(from)));
+            }
+        }
         let inner = self.inner.borrow();
         match &*inner {
             Inner::Tcp(state) => {
@@ -529,21 +593,23 @@ impl Socket {
                     }
                 })
             }
-            Inner::Udp(state) => {
-                let handle = state.handle;
-                drop(inner);
-                with_stack(|stack| {
-                    match stack.sockets.get_mut::<udp::Socket>(handle).recv_slice(dst) {
-                        Ok((n, meta)) => Ok((n, Some(meta.endpoint))),
-                        Err(_) => Err(EAGAIN),
-                    }
-                })
-            }
+            Inner::Udp(_) => Err(EAGAIN),
         }
     }
 
     /// 写一段数据。`dst` 只对 UDP 有意义；TCP 用已建立的连接。
     pub fn write(&self, src: &[u8], dst: Option<IpEndpoint>) -> Result<usize, isize> {
+        // 未绑定的 UDP socket 在这里顺手占一个临时端口，需要可变借用。
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Inner::Udp(state) = &mut *inner
+                && state.port == 0
+            {
+                let port = next_port();
+                state.port = port;
+                state.local = Some((IpAddress::v4(0, 0, 0, 0), port));
+            }
+        }
         let inner = self.inner.borrow();
         match &*inner {
             Inner::Tcp(state) => {
@@ -566,20 +632,13 @@ impl Socket {
             }
             Inner::Udp(state) => {
                 let target = dst.or(state.peer).ok_or(EINVAL)?;
-                let handle = state.handle;
+                let port = state.port;
                 drop(inner);
                 with_stack(|stack| {
-                    let socket = stack.sockets.get_mut::<udp::Socket>(handle);
-                    // 没 bind 过的 UDP socket 没有本地端口，smoltcp 会拒绝发送。
-                    if socket.endpoint().port == 0 {
-                        socket
-                            .bind(IpListenEndpoint {
-                                addr: None,
-                                port: next_port(),
-                            })
-                            .map_err(|_| EADDRINUSE)?;
-                    }
-                    socket
+                    let handle = udp_endpoint(stack, port);
+                    stack
+                        .sockets
+                        .get_mut::<udp::Socket>(handle)
                         .send_slice(src, target)
                         .map(|()| src.len())
                         .map_err(|_| EAGAIN)
@@ -652,19 +711,7 @@ impl Socket {
                     .ok()
                     .flatten()
             }
-            Inner::Udp(state) => {
-                let handle = state.handle;
-                drop(inner);
-                with_stack(|stack| {
-                    let endpoint = stack.sockets.get::<udp::Socket>(handle).endpoint();
-                    Ok(Some(IpEndpoint::new(
-                        endpoint.addr.unwrap_or(IpAddress::v4(127, 0, 0, 1)),
-                        endpoint.port,
-                    )))
-                })
-                .ok()
-                .flatten()
-            }
+            Inner::Udp(state) => state.local.map(|(addr, port)| IpEndpoint::new(addr, port)),
         }
     }
 
@@ -706,7 +753,7 @@ impl Socket {
                     return (false, None, Vec::new());
                 }
                 state.removed = true;
-                (false, Some(state.handle), Vec::new())
+                (false, None, Vec::new())
             }
         }
     }
@@ -714,6 +761,18 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        {
+            let inner = self.inner.borrow();
+            if let Inner::Udp(state) = &*inner {
+                let port = state.port;
+                let removed = state.removed;
+                drop(inner);
+                if !removed {
+                    udp_release(port);
+                }
+                return;
+            }
+        }
         let (tcp_kind, handle, queued) = self.take_handles();
         let Some(handle) = handle else {
             return;
@@ -755,18 +814,15 @@ pub fn socket(domain: usize, sock_type: usize, protocol: usize) -> Result<Rc<Soc
         let socket = if kind == SOCK_STREAM {
             Socket::tcp(stack.sockets.add(new_tcp()), false, None)
         } else {
-            Socket::udp(stack.sockets.add(udp::Socket::new(
-                udp::PacketBuffer::new(
-                    vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
-                    vec![0; UDP_SIZE],
-                ),
-                udp::PacketBuffer::new(
-                    vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
-                    vec![0; UDP_SIZE],
-                ),
-            )))
+            Socket::udp()
         };
-        Ok(Rc::new(socket))
+        let socket = Rc::new(socket);
+        if kind != SOCK_STREAM {
+            let mut registry = UDP_SOCKETS.lock();
+            registry.retain(|entry| entry.0.strong_count() > 0);
+            registry.push(SocketEntry(Rc::downgrade(&socket)));
+        }
+        Ok(socket)
     })
 }
 
@@ -791,15 +847,18 @@ pub fn bind(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize> {
             })
         }
         Inner::Udp(state) => {
-            let handle = state.handle;
+            if state.local.is_some() {
+                return Err(EINVAL);
+            }
+            state.port = port;
+            state.local = Some((addr, port));
             drop(inner);
             with_stack(|stack| {
-                stack
-                    .sockets
-                    .get_mut::<udp::Socket>(handle)
-                    .bind(listen_endpoint(addr, port))
-                    .map_err(|_| EADDRINUSE)
-            })
+                udp_endpoint(stack, port);
+                Ok(())
+            })?;
+            // 端点建好之后再登记，`Drop` 时才能按端口反查。
+            Ok(())
         }
     }
 }
@@ -833,21 +892,22 @@ pub fn connect(socket: &Socket, addr: IpAddress, port: u16) -> Result<(), isize>
     match &mut *inner {
         Inner::Udp(state) => {
             state.peer = Some(IpEndpoint::new(addr, port));
-            let handle = state.handle;
+            // 没有绑过就先占一个临时端口，否则对端回包没有目标。
+            let fresh = state.port == 0;
+            let local_port = if fresh {
+                let port = next_port();
+                state.port = port;
+                state.local = Some((IpAddress::v4(0, 0, 0, 0), port));
+                port
+            } else {
+                state.port
+            };
             drop(inner);
             with_stack(|stack| {
-                let socket = stack.sockets.get_mut::<udp::Socket>(handle);
-                // 已连接的 UDP socket 必须有本地端口，否则对端回包没有目标。
-                if socket.endpoint().port == 0 {
-                    socket
-                        .bind(IpListenEndpoint {
-                            addr: None,
-                            port: next_port(),
-                        })
-                        .map_err(|_| EADDRINUSE)?;
-                }
+                udp_endpoint(stack, local_port);
                 Ok(())
-            })
+            })?;
+            Ok(())
         }
         Inner::Tcp(state) => {
             if state.listening {
@@ -921,7 +981,131 @@ enum ConnectStage {
     Refused,
 }
 
-/// 主动连接是否已经完成握手。
+/// 找（或建）这个端口的共享接收端点。端口上第一次有人绑定时建真正的 socket。
+fn udp_endpoint(stack: &mut Stack, port: u16) -> SocketHandle {
+    let mut registry = UDP_ENDPOINTS.lock();
+    if let Some(endpoint) = registry.iter().find(|entry| entry.port == port) {
+        return endpoint.handle;
+    }
+    let handle = stack.sockets.add(udp::Socket::new(
+        udp::PacketBuffer::new(
+            vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
+            vec![0; UDP_SIZE],
+        ),
+        udp::PacketBuffer::new(
+            vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
+            vec![0; UDP_SIZE],
+        ),
+    ));
+    // 绑到"任意地址"，具体地址由各成员自己记，分发时再按绑定地址过滤。
+    let _ = stack
+        .sockets
+        .get_mut::<udp::Socket>(handle)
+        .bind(IpListenEndpoint { addr: None, port });
+    registry.push(UdpEndpoint { port, handle });
+    handle
+}
+
+/// 逻辑 socket 关闭后，端口上没人了就回收共享端点。
+fn udp_release(port: u16) {
+    if port == 0 {
+        let mut registry = UDP_SOCKETS.lock();
+        registry.retain(|entry| entry.0.strong_count() > 0);
+        return;
+    }
+    let in_use = {
+        let registry = UDP_SOCKETS.lock();
+        registry.iter().any(|entry| {
+            entry.0.upgrade().is_some_and(|socket| {
+                let inner = socket.inner.borrow();
+                matches!(&*inner, Inner::Udp(state) if state.port == port && !state.removed)
+            })
+        })
+    };
+    if in_use {
+        return;
+    }
+    let mut guard = STACK.lock();
+    let Some(stack) = guard.as_mut() else {
+        return;
+    };
+    let handle = {
+        let mut registry = UDP_ENDPOINTS.lock();
+        let Some(index) = registry.iter().position(|entry| entry.port == port) else {
+            return;
+        };
+        registry.remove(index).handle
+    };
+    stack.sockets.remove(handle);
+}
+
+/// 报文该交给谁。
+///
+/// 1. 四元组精确匹配：已 `connect` 到这个源的 socket 优先。
+/// 2. 否则按绑定规则：绑定地址正好是报文目的地址的未连接 socket。
+/// 3. 再退到绑定通配地址的未连接 socket。
+fn udp_target(members: &[UdpMember], from: IpEndpoint, to: IpAddress) -> Option<usize> {
+    if let Some(index) = members.iter().position(|member| member.peer == Some(from)) {
+        return Some(index);
+    }
+    if let Some(index) = members
+        .iter()
+        .position(|member| member.peer.is_none() && !member.any_addr && member.bound == Some(to))
+    {
+        return Some(index);
+    }
+    members
+        .iter()
+        .position(|member| member.peer.is_none() && member.any_addr)
+}
+
+/// 分发时用到的成员快照。
+struct UdpMember {
+    socket: Weak<Socket>,
+    peer: Option<IpEndpoint>,
+    bound: Option<IpAddress>,
+    any_addr: bool,
+}
+
+/// 收一轮共享端点上的报文并分给各逻辑 socket。
+fn pump_udp(stack: &mut Stack) {
+    let mut registry = UDP_ENDPOINTS.lock();
+    for endpoint in registry.iter_mut() {
+        let members = udp_members(endpoint.port);
+        if members.is_empty() {
+            continue;
+        }
+        loop {
+            let mut buffer = [0u8; UDP_SIZE];
+            let received = stack
+                .sockets
+                .get_mut::<udp::Socket>(endpoint.handle)
+                .recv_slice(&mut buffer);
+            let Ok((len, meta)) = received else {
+                break;
+            };
+            let from = meta.endpoint;
+            let Some(index) = udp_target(
+                &members,
+                from,
+                meta.local_address.unwrap_or(IpAddress::v4(0, 0, 0, 0)),
+            ) else {
+                continue;
+            };
+            let Some(socket) = members[index].socket.upgrade() else {
+                continue;
+            };
+            let mut inner = socket.inner.borrow_mut();
+            if let Inner::Udp(state) = &mut *inner
+                && state.queue.len() < UDP_QUEUE_DEPTH
+            {
+                state.queue.push_back((buffer[..len].to_vec(), from));
+            }
+        }
+    }
+}
+
+/// 主动连接是否已经完成握手。/// 主动连接是否已经完成握手。/// 主动连接是否已经完成握手。
 ///
 /// 对端可能在建连之后、调用方还没读取结果之前就发了 FIN，本地直接进 CloseWait。
 /// 那同样算连接成功——调用方接着读就能拿到数据和 EOF，不能当成"还在连接中"。
