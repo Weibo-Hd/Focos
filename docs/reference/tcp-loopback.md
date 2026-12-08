@@ -160,3 +160,21 @@ FOCOS_BOOT_OK
 回收路径拆出了 `reap_entries`，宿主测试可以直接驱动它：用自建的 smoltcp 测试设备喂一条构造好的 SYN，让监听槽停在 `SynReceived`；确认未超时时不动，推进受控时钟超过超时后，走真实回收路径把句柄移除、队列清空，`admits` 确认 backlog 恢复。这就是之前缺的那块设备级证据，不需要生产环境注入接口。
 
 旧的纯函数测试保留作补充：要在 `SynReceived` 停住，得从用户态发一个不回 ACK 的 SYN，现在没有 raw socket，loopback 上握手又总是同步完成。现在是三组宿主单测：`handshake_timeout_ticks` 按 `TIMEBASE_HZ` 换算、`reap_decision` 在受控时钟下"未超时不回收 / 超时回收 / 已建好的永不回收"、`admits` 验证回收后容量恢复。这些都是纯函数级验证，没有经过 smoltcp 设备；要做端到端得构造一个不回 ACK 的 SYN 报文，需要测试设备或生产 raw socket，暂未做。
+
+## UDP 分流验证（2026-12-07）
+
+`tests/process/net_udp_ports.rs`：两个 UDP socket 都绑 `127.0.0.1:5025`，两个对端从不同本地端口各发一条（`alpha` / `beta`）。
+
+```
+udp: bind A rc=0
+udp: bind B rc=0
+udp: client sent bytes 5
+udp: client sent bytes 4
+udp: pre socket A got alpha
+udp: pre socket A got beta
+udp: drain end
+```
+
+两条报文都落在先绑定的 A 上，B 一条也没收到。iperf3 的并行 UDP 服务端正是每个流各绑一个 5001 的 UDP socket，靠 Linux 的四元组分流；smoltcp 0.14 的 `udp::Socket` 没有 `connect`，入站只按本地端口匹配，所以这里必然全投给第一个 socket。**分流假设成立，首个异常点在"分发"这一步**，不在绑定、就绪或协议协商。
+
+可选的实现位置：在 `net.rs` 里每个本地端口只留一个 smoltcp UDP socket，收包时按报文源地址+端口匹配到对应 FD（已 `connect` 过的优先），未匹配的给端口上第一个未连接 FD。这需要给出 peek + 按 peer 过滤的能力，属于 UDP 收包路径的改造；是否这么做等架构师定。
