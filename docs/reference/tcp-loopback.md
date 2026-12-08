@@ -178,3 +178,24 @@ udp: drain end
 两条报文都落在先绑定的 A 上，B 一条也没收到。iperf3 的并行 UDP 服务端正是每个流各绑一个 5001 的 UDP socket，靠 Linux 的四元组分流；smoltcp 0.14 的 `udp::Socket` 没有 `connect`，入站只按本地端口匹配，所以这里必然全投给第一个 socket。**分流假设成立，首个异常点在"分发"这一步**，不在绑定、就绪或协议协商。
 
 可选的实现位置：在 `net.rs` 里每个本地端口只留一个 smoltcp UDP socket，收包时按报文源地址+端口匹配到对应 FD（已 `connect` 过的优先），未匹配的给端口上第一个未连接 FD。这需要给出 peek + 按 peer 过滤的能力，属于 UDP 收包路径的改造；是否这么做等架构师定。
+
+### UDP 共享接收端点（2026-12-08）
+
+按评审意见在网络层做了共享接收端点：每个本地端口只留一个真正的 smoltcp `udp::Socket`（绑定通配地址），逻辑 socket 只记自己的 peer 和一个 32 条深度的接收队列。
+
+- 收包在网络轮询里**只取一次**，然后按"四元组精确匹配的已连接 socket → 绑定地址匹配的未连接 socket → 通配兜底"分发；
+- 每条流有独立队列，一条堵不住另一条；
+- 端口上最后一个 socket 关闭时回收端点；
+- 绑定地址和地址族仍按各成员自己记录的语义走，共享端点只负责收。
+
+用例 `tests/process/net_udp_ports.rs` 按 iperf3 的实际顺序补了回归：两个 socket 先 `bind` 同一端口，再各自 `connect` 到不同对端；修复前两条报文都落在 A，修复后：
+
+```
+udp: conn A got one
+udp: conn A closed
+udp: conn B got two after close
+```
+
+真实 iperf3 `-u -P 5`：musl 与 glibc 都 `iperf Done.`、退出 0；原版组两套各 **6/6 success**（此前 `PARALLEL_UDP` 必挂）。
+
+接收端仍会有丢包（约 60% 丢包率，发送端 11.9 MB / 接收 4.2 MB），原因是每轮轮询才搬一次数据、队列 32 条，追不上 1 Gbps 的发送速率。功能验收不受影响，吞吐优化留待后续。
