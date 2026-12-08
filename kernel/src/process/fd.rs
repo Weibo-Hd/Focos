@@ -280,6 +280,7 @@ impl OpenFile {
             ino,
             kind,
             mode: self.mode,
+            rdev: 0,
             uid: 0,
             gid: 0,
             nlink: 1,

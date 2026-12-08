@@ -4,16 +4,16 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ptr::NonNull;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use virtio_drivers::device::blk::{BlkReq, BlkResp, VirtIOBlk};
 use virtio_drivers::transport::mmio::{MmioTransport, VirtIOHeader};
 use virtio_drivers::transport::{DeviceType, Transport};
 use virtio_drivers::{BufferDirection, Hal, PhysAddr as VirtioPhysAddr};
 
-use crate::block::{BLOCK_SIZE, BlockDevice, BlockError};
+use crate::block::{BLOCK_SIZE, BlockDevice, BlockError, ControllerStats};
 use crate::hal;
-use crate::mm::address::{KERNEL_MMIO_OFFSET, PhysAddr};
+use crate::mm::address::{KERNEL_MMIO_OFFSET, PAGE_SIZE, PhysAddr};
 use crate::mm::frame::{alloc_raw_frames, dealloc_raw_frames};
 
 /// 单次同步块读写轮询超时秒数（基于 `time` CSR，关中断时仍推进）。
@@ -26,17 +26,21 @@ const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 /// 为 `virtio-drivers` 提供的 DMA 与 MMIO 适配层。
 pub struct VirtIOHal;
 
+static VIRTIO_DMA_PAGES: AtomicUsize = AtomicUsize::new(0);
+
 unsafe impl Hal for VirtIOHal {
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (VirtioPhysAddr, NonNull<u8>) {
         let base_ppn = alloc_raw_frames(pages).expect("VirtIO DMA allocation failed");
         let pa = base_ppn.start_addr().0;
         // 恒等映射下物理地址即内核可读写虚拟地址。
         let vaddr = NonNull::new(pa as *mut u8).expect("VirtIO DMA address is null");
+        VIRTIO_DMA_PAGES.fetch_add(pages, Ordering::Relaxed);
         (pa, vaddr)
     }
 
     unsafe fn dma_dealloc(paddr: VirtioPhysAddr, _vaddr: NonNull<u8>, pages: usize) -> i32 {
         dealloc_raw_frames(PhysAddr(paddr).floor(), pages);
+        VIRTIO_DMA_PAGES.fetch_sub(pages, Ordering::Relaxed);
         0
     }
 
@@ -72,6 +76,7 @@ pub struct VirtIOBlock {
     timeout_ticks: u64,
     buffers: Option<IoBuffers>,
     timed_out: bool,
+    stats: ControllerStats,
 }
 
 impl VirtIOBlock {
@@ -109,9 +114,17 @@ impl VirtIOBlock {
                 continue;
             }
             let supports_flush = (transport.read_device_features() & VIRTIO_BLK_F_FLUSH) != 0;
+            let dma_before = VIRTIO_DMA_PAGES.load(Ordering::Relaxed);
             let Ok(blk) = VirtIOBlk::<VirtIOHal, MmioTransport>::new(transport) else {
                 continue;
             };
+            let dma_pages = VIRTIO_DMA_PAGES
+                .load(Ordering::Relaxed)
+                .saturating_sub(dma_before);
+            let driver_buffer_bytes = dma_pages * PAGE_SIZE
+                + core::mem::size_of::<BlkReq>()
+                + core::mem::size_of::<BlkResp>()
+                + BLOCK_SIZE;
             let capacity = blk.capacity();
             let buffers = IoBuffers {
                 req: Box::new(BlkReq::default()),
@@ -125,6 +138,10 @@ impl VirtIOBlock {
                 timeout_ticks,
                 buffers: Some(buffers),
                 timed_out: false,
+                stats: ControllerStats {
+                    driver_buffer_bytes,
+                    ..ControllerStats::default()
+                },
             });
         }
         found
@@ -176,6 +193,7 @@ impl BlockDevice for VirtIOBlock {
         }
 
         let mut bufs = self.buffers.take().ok_or(BlockError::Io)?;
+        self.stats.read_submissions += 1;
         // SAFETY: `bufs` 位于堆上且在本请求完成前不被释放或别名访问。
         let token = match unsafe {
             self.inner.read_blocks_nb(
@@ -187,6 +205,7 @@ impl BlockDevice for VirtIOBlock {
         } {
             Ok(token) => token,
             Err(_) => {
+                self.stats.failures += 1;
                 self.buffers = Some(bufs);
                 return Err(BlockError::Io);
             }
@@ -194,6 +213,7 @@ impl BlockDevice for VirtIOBlock {
 
         if self.wait_token(token).is_err() {
             // 请求仍在设备侧飞行：故意泄露堆中转缓冲区并标记设备失效，避免后续 DMA 写坏释放内存。
+            self.stats.failures += 1;
             self.timed_out = true;
             core::mem::forget(bufs);
             return Err(BlockError::Io);
@@ -206,6 +226,9 @@ impl BlockDevice for VirtIOBlock {
         };
         if res.is_ok() {
             buffer.copy_from_slice(&bufs.data[..]);
+            self.stats.read_bytes += BLOCK_SIZE as u64;
+        } else {
+            self.stats.failures += 1;
         }
         self.buffers = Some(bufs);
         res.map_err(|_| BlockError::Io)
@@ -224,6 +247,7 @@ impl BlockDevice for VirtIOBlock {
 
         let mut bufs = self.buffers.take().ok_or(BlockError::Io)?;
         bufs.data.copy_from_slice(buffer);
+        self.stats.write_submissions += 1;
         // SAFETY: `bufs` 位于堆上且在本请求完成前不被释放或别名访问。
         let token = match unsafe {
             self.inner.write_blocks_nb(
@@ -235,6 +259,7 @@ impl BlockDevice for VirtIOBlock {
         } {
             Ok(token) => token,
             Err(_) => {
+                self.stats.failures += 1;
                 self.buffers = Some(bufs);
                 return Err(BlockError::Io);
             }
@@ -242,6 +267,7 @@ impl BlockDevice for VirtIOBlock {
 
         if self.wait_token(token).is_err() {
             // 请求仍在设备侧飞行：泄露中转缓冲区并标记设备失效，避免 UAF。
+            self.stats.failures += 1;
             self.timed_out = true;
             core::mem::forget(bufs);
             return Err(BlockError::Io);
@@ -253,6 +279,11 @@ impl BlockDevice for VirtIOBlock {
                 .complete_write_blocks(token, &bufs.req, &bufs.data[..], &mut bufs.resp)
         };
         self.buffers = Some(bufs);
+        if res.is_ok() {
+            self.stats.write_bytes += BLOCK_SIZE as u64;
+        } else {
+            self.stats.failures += 1;
+        }
         res.map_err(|_| BlockError::Io)
     }
 
@@ -264,9 +295,30 @@ impl BlockDevice for VirtIOBlock {
             return Err(BlockError::Io);
         }
         // 注：virtio-drivers 0.7.5 未暴露非阻塞 flush_nb，此处调用其同步 flush 接口。
-        self.inner.flush().map_err(|err| match err {
-            virtio_drivers::Error::Unsupported => BlockError::Unsupported,
-            _ => BlockError::Io,
-        })
+        self.stats.flush_submissions += 1;
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(virtio_drivers::Error::Unsupported) => {
+                self.stats.flush_submissions -= 1;
+                Err(BlockError::Unsupported)
+            }
+            Err(_) => {
+                self.stats.failures += 1;
+                Err(BlockError::Io)
+            }
+        }
+    }
+
+    fn controller_stats(&self) -> Option<ControllerStats> {
+        Some(self.stats)
+    }
+
+    fn reset_controller_stats(&mut self) {
+        self.stats = ControllerStats {
+            driver_cache_bytes: self.stats.driver_cache_bytes,
+            driver_readahead_bytes: self.stats.driver_readahead_bytes,
+            driver_buffer_bytes: self.stats.driver_buffer_bytes,
+            ..ControllerStats::default()
+        };
     }
 }

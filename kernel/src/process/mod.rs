@@ -8,6 +8,7 @@ mod files;
 mod futex;
 mod memory;
 mod poll;
+mod rt_prio;
 pub mod runtime;
 mod shm;
 mod signal;
@@ -88,7 +89,6 @@ impl Usage {
 
 const SIGPIPE: i32 = 13;
 const SIGCHLD: usize = 17;
-const RLIMIT_RTPRIO: usize = 14;
 
 #[derive(Clone)]
 struct FsContext {
@@ -200,6 +200,14 @@ impl SchedEntity for Task {
 }
 
 impl Task {
+    fn sync_memory_limits(&self) {
+        // CLONE_VM 可跨线程组共享地址空间，扩栈时使用当前任务的限制和权限。
+        let mut memory = self.memory.borrow_mut();
+        memory.set_rlimits(self.rlimits.clone());
+        memory.set_stack_limit(self.stack_limit.clone());
+        memory.set_privileged(self.creds.euid == 0);
+    }
+
     fn fs_creds(&self) -> FsCreds {
         self.creds.fs_creds()
     }
@@ -423,6 +431,7 @@ enum Action {
 }
 
 struct Zombie {
+    uid: u32,
     pid: usize,
     parent: usize,
     group: usize,
@@ -539,6 +548,7 @@ impl Scheduler {
         let mut wrote = self.flush_parent_notices(running);
         while i < self.blocked.len() {
             let (task, wait) = &mut self.blocked[i];
+            task.sync_memory_limits();
             task.update_timer();
             let wanted_signal =
                 matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
@@ -683,6 +693,9 @@ impl Scheduler {
             }
         }
         wrote |= self.flush_parent_notices(running);
+        if let Some(task) = running {
+            task.sync_memory_limits();
+        }
         wrote
     }
 
@@ -755,6 +768,15 @@ impl Scheduler {
         if new_mount_ns && task.creds.euid != 0 {
             return Err(EPERM);
         }
+        if task.creds.uid != 0 && task.creds.euid != 0 {
+            let uid = task.creds.uid;
+            let count = 1
+                + self.live().filter(|t| t.creds.uid == uid).count()
+                + self.zombies.iter().filter(|z| z.uid == uid).count();
+            if count >= task.rlimits.borrow()[abi::RLIMIT_NPROC][0] {
+                return Err(EAGAIN);
+            }
+        }
         self.ready
             .try_reserve_one(SchedRank::from_policy(policy, priority))
             .map_err(|_| EAGAIN)?;
@@ -763,10 +785,18 @@ impl Scheduler {
                 task.memory.borrow().check(ptr, 4, true)?;
             }
         }
+        let child_rlimits = if thread {
+            task.rlimits.clone()
+        } else {
+            Rc::new(RefCell::new(*task.rlimits.borrow()))
+        };
         let memory = if vm {
             task.memory.clone()
         } else {
-            Rc::new(RefCell::new(task.memory.borrow().fork()?))
+            let mut memory = task.memory.borrow().fork()?;
+            memory.set_rlimits(child_rlimits.clone());
+            memory.set_privileged(task.creds.euid == 0);
+            Rc::new(RefCell::new(memory))
         };
         let pid = self.next_pid;
         let next = pid
@@ -842,11 +872,7 @@ impl Scheduler {
             },
             fs_context,
             stack_limit: child_stack_limit,
-            rlimits: if thread {
-                task.rlimits.clone()
-            } else {
-                Rc::new(RefCell::new(*task.rlimits.borrow()))
-            },
+            rlimits: child_rlimits,
             dead_threads: if thread {
                 task.dead_threads.clone()
             } else {
@@ -1078,6 +1104,41 @@ impl Scheduler {
         }
     }
 
+    fn check_cpu_rlimit(&self, task: &Task, running: Option<&Task>) {
+        let [soft, hard] = task.rlimits.borrow()[abi::RLIMIT_CPU];
+        if soft == usize::MAX && hard == usize::MAX {
+            return;
+        }
+        let mut usage = self.group_usage(task, false);
+        if let Some(running) =
+            running.filter(|running| running.tgid == task.tgid && running.pid != task.pid)
+        {
+            usage.accumulate(running.usage);
+        }
+        let total_ticks = u128::from(usage.user) + u128::from(usage.system);
+        let hz = u128::from(self.timer.frequency.max(1));
+        let reached = |seconds: u128| {
+            if seconds == 0 {
+                total_ticks > 0
+            } else {
+                total_ticks >= seconds.saturating_mul(hz)
+            }
+        };
+        if hard != usize::MAX && reached(hard as u128) {
+            let _ = task.queue_group_signal(signal::Info::kernel(abi::SIGKILL));
+            return;
+        }
+        if soft != usize::MAX && reached(soft as u128) {
+            let _ = task.queue_group_signal(signal::Info::kernel(abi::SIGXCPU));
+            let next_soft = ((total_ticks / hz) as usize)
+                .saturating_add(1)
+                .min(hard.min(usize::MAX - 1));
+            if soft < next_soft {
+                task.rlimits.borrow_mut()[abi::RLIMIT_CPU][0] = next_soft;
+            }
+        }
+    }
+
     fn group_usage(&self, current: &Task, children: bool) -> Usage {
         let dead = current.dead_threads.borrow();
         let mut sum = if children { dead.children } else { dead.usage };
@@ -1206,6 +1267,7 @@ impl Scheduler {
         total_usage.accumulate(dead.children);
         runtime::mark_zombie(task.tgid);
         self.zombies.push(Zombie {
+            uid: task.creds.uid,
             pid: task.tgid,
             parent: task.parent,
             group: task.group,
@@ -1260,7 +1322,9 @@ impl Scheduler {
                 continue;
             };
             loop {
+                task.sync_memory_limits();
                 task.update_timer();
+                self.check_cpu_rlimit(&task, None);
                 if let Some(status) = task.deliver_signal() {
                     if let Some(exit) = self.exit_task(task, status, true) {
                         return Ok(exit);
@@ -1352,10 +1416,11 @@ impl Scheduler {
                             continue;
                         }
                         if (load_page_fault || store_page_fault)
-                            && task
-                                .memory
-                                .borrow_mut()
-                                .grow_stack(address, task.stack_limit.get()[0])
+                            && task.memory.borrow_mut().grow_stack(
+                                address,
+                                task.stack_limit.get()[0],
+                                task.creds.euid == 0,
+                            )
                         {
                             task.usage.minor_faults += 1;
                             continue;
@@ -1397,6 +1462,8 @@ impl Scheduler {
                             .usage
                             .system
                             .saturating_add(hal::read_time().wrapping_sub(trap_time));
+                        task.update_timer();
+                        self.check_cpu_rlimit(&task, None);
                         if self.trace {
                             match &result {
                                 Err(e) => hal::console_write_fmt(format_args!(
@@ -1433,6 +1500,7 @@ impl Scheduler {
                                 }
                                 runtime::set_task_state(&task, runtime::SLEEPING);
                                 self.blocked.push((task, wait));
+                                while self.wake(None) {}
                                 break;
                             }
                             Ok(action @ (Action::Exit(_) | Action::ExitThread(_))) => {
@@ -1585,6 +1653,13 @@ pub unsafe fn run(
     )?;
     let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
     memory.set_stack_limit(init_stack_limit.clone());
+    let mut limits = [[usize::MAX; 2]; 16];
+    limits[abi::RLIMIT_STACK] = [memory::STACK_CAPACITY; 2];
+    limits[abi::RLIMIT_NOFILE] = [fd::FD_LIMIT; 2];
+    limits[abi::RLIMIT_RTPRIO] = [0; 2];
+    let init_rlimits = Rc::new(RefCell::new(limits));
+    memory.set_rlimits(init_rlimits.clone());
+    memory.set_privileged(creds.euid == 0);
     let files = volume.files.clone();
     let fds = Fds::stdio(&volume)?;
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
@@ -1615,13 +1690,7 @@ pub unsafe fn run(
         fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
         dead_threads: Rc::default(),
         stack_limit: init_stack_limit,
-        rlimits: {
-            let mut limits = [[usize::MAX; 2]; 16];
-            limits[3] = [memory::STACK_CAPACITY; 2];
-            limits[7] = [fd::FD_LIMIT; 2];
-            limits[RLIMIT_RTPRIO] = [0; 2];
-            Rc::new(RefCell::new(limits))
-        },
+        rlimits: init_rlimits,
         robust_list: 0,
         clear_tid: 0,
         signal_mask: 0,

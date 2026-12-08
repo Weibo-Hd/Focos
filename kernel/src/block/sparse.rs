@@ -6,7 +6,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use super::{BLOCK_SIZE, BlockDevice, BlockError};
+use super::{
+    BLOCK_SIZE, BlockCache, BlockDevice, BlockDeviceTelemetry, BlockError, CacheConfigError,
+    ControllerStats,
+};
 
 /// 线程安全的共享块设备接口，供 `/dev` 块节点与挂载文件系统共用。
 pub trait SharedBlockDevice: Send + Sync {
@@ -15,6 +18,20 @@ pub trait SharedBlockDevice: Send + Sync {
     fn read_block(&self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError>;
     fn write_block(&self, block: u64, buffer: &[u8]) -> Result<(), BlockError>;
     fn flush(&self) -> Result<(), BlockError>;
+
+    fn telemetry(&self) -> Option<BlockDeviceTelemetry> {
+        None
+    }
+
+    fn configure_cache(&self, _capacity_blocks: usize) -> Result<(), CacheConfigError> {
+        Err(CacheConfigError::Unsupported)
+    }
+
+    fn reset_controller_stats(&self) {}
+
+    fn reset_telemetry(&self, _drop_cache: bool) -> Result<(), BlockError> {
+        Err(BlockError::Unsupported)
+    }
 }
 
 /// 用互斥锁包装任意独占 `BlockDevice`，支持跨 `/dev` 与 `mount`/`umount` 复用。
@@ -57,6 +74,66 @@ impl<D: BlockDevice + Send> SharedBlockDevice for MutexBlockDevice<D> {
     }
 }
 
+pub struct CachedBlockDevice<D> {
+    read_only: bool,
+    inner: Mutex<BlockCache<D>>,
+}
+
+impl<D: BlockDevice + Send> CachedBlockDevice<D> {
+    pub fn new(
+        device: D,
+        read_only: bool,
+        capacity_blocks: usize,
+    ) -> Result<Self, CacheConfigError> {
+        Ok(Self {
+            read_only,
+            inner: Mutex::new(BlockCache::new(device, capacity_blocks)?),
+        })
+    }
+}
+
+impl<D: BlockDevice + Send> SharedBlockDevice for CachedBlockDevice<D> {
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn block_count(&self) -> u64 {
+        self.inner.lock().block_count()
+    }
+
+    fn read_block(&self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.inner.lock().read_block(block, buffer)
+    }
+
+    fn write_block(&self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if self.read_only {
+            return Err(BlockError::Io);
+        }
+        self.inner.lock().write_block(block, buffer)
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        self.inner.lock().flush()
+    }
+
+    fn telemetry(&self) -> Option<BlockDeviceTelemetry> {
+        Some(self.inner.lock().telemetry())
+    }
+
+    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), CacheConfigError> {
+        self.inner.lock().reconfigure(capacity_blocks)
+    }
+
+    fn reset_controller_stats(&self) {
+        self.inner.lock().reset_controller_stats();
+    }
+
+    fn reset_telemetry(&self, drop_cache: bool) -> Result<(), BlockError> {
+        self.inner.lock().reset_telemetry(drop_cache);
+        Ok(())
+    }
+}
+
 /// 将 `Arc<dyn SharedBlockDevice>` 适配为独占所有权的 `BlockDevice` 传给文件系统后端。
 #[derive(Clone)]
 pub struct ArcBlockDevice(pub Arc<dyn SharedBlockDevice>);
@@ -76,6 +153,55 @@ impl BlockDevice for ArcBlockDevice {
 
     fn flush(&mut self) -> Result<(), BlockError> {
         self.0.flush()
+    }
+
+    fn controller_stats(&self) -> Option<ControllerStats> {
+        self.0.telemetry().and_then(|stats| stats.controller)
+    }
+
+    fn reset_controller_stats(&mut self) {
+        self.0.reset_controller_stats();
+    }
+}
+
+/// 提供只读视图，保留底层设备的缓存管理接口。
+pub struct ReadOnlySharedBlockDevice(pub Arc<dyn SharedBlockDevice>);
+
+impl SharedBlockDevice for ReadOnlySharedBlockDevice {
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn block_count(&self) -> u64 {
+        self.0.block_count()
+    }
+
+    fn read_block(&self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.0.read_block(block, buffer)
+    }
+
+    fn write_block(&self, _block: u64, _buffer: &[u8]) -> Result<(), BlockError> {
+        Err(BlockError::Io)
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        self.0.flush()
+    }
+
+    fn telemetry(&self) -> Option<BlockDeviceTelemetry> {
+        self.0.telemetry()
+    }
+
+    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), CacheConfigError> {
+        self.0.configure_cache(capacity_blocks)
+    }
+
+    fn reset_controller_stats(&self) {
+        self.0.reset_controller_stats();
+    }
+
+    fn reset_telemetry(&self, drop_cache: bool) -> Result<(), BlockError> {
+        self.0.reset_telemetry(drop_cache)
     }
 }
 
@@ -137,6 +263,22 @@ impl SharedBlockDevice for PartitionBlockDevice {
 
     fn flush(&self) -> Result<(), BlockError> {
         self.inner.flush()
+    }
+
+    fn telemetry(&self) -> Option<BlockDeviceTelemetry> {
+        self.inner.telemetry()
+    }
+
+    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), CacheConfigError> {
+        self.inner.configure_cache(capacity_blocks)
+    }
+
+    fn reset_controller_stats(&self) {
+        self.inner.reset_controller_stats();
+    }
+
+    fn reset_telemetry(&self, drop_cache: bool) -> Result<(), BlockError> {
+        self.inner.reset_telemetry(drop_cache)
     }
 }
 

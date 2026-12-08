@@ -12,13 +12,14 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 use focos_kernel::block::{
-    ArcBlockDevice, BLOCK_SIZE, BlockDevice, BlockError, MutexBlockDevice, SharedBlockDevice,
+    ArcBlockDevice, BLOCK_SIZE, BlockDevice, BlockError, CachedBlockDevice, CountingBlockDevice,
+    DEFAULT_CACHE_BLOCKS, MAX_CACHE_BLOCKS, ReadOnlySharedBlockDevice, SharedBlockDevice,
     SparseBlockDevice, probe_mbr_partition,
 };
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
     DevFs, Ext4Filesystem, Ext4Fs, Fat32Fs, FsClock, FsError, MountNamespace, NullConsole,
-    OpenFlags, ProcFs, ProcStateProvider, ProcTaskStatus, TmpFs, Vfs, unpack_newc_cpio,
+    OpenFlags, ProcFs, ProcStateProvider, ProcTaskStatus, SysFs, TmpFs, Vfs, unpack_newc_cpio,
 };
 use focos_kernel::process;
 use focos_kernel::{hal, mm, net, platform};
@@ -195,6 +196,16 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
         unsafe { VirtIOBlock::probe_all(&boot.virtio_mmio, boot.timebase_hz) }.into_iter();
     let words = boot_words(&boot.bootargs);
     let options = words.split(|word| word == "--").next().unwrap_or_default();
+    let bcache_blocks = options
+        .iter()
+        .find_map(|word| word.strip_prefix("focos.bcache="))
+        .map_or(DEFAULT_CACHE_BLOCKS, |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&capacity| capacity <= MAX_CACHE_BLOCKS)
+                .expect("focos.bcache must be 0..=16384")
+        });
     let total_kib = ((boot.ram.end - boot.ram.start) / 1024) as u64;
     let explicit_disk_root = options.iter().any(|word| word == "root=/dev/vda");
     if options.iter().any(|word| word == "focos.check-mm") {
@@ -211,6 +222,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
         run_ext4_root(
             first_disk.expect("root=/dev/vda requested without a disk"),
             disks.next(),
+            bcache_blocks,
             total_kib,
             &boot.bootargs,
             boot.timebase_hz,
@@ -227,6 +239,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                 boot_cpio_rootfs(
                     first_disk.into_iter().chain(disks),
                     &words,
+                    bcache_blocks,
                     &boot.bootargs,
                     total_kib,
                     boot.timebase_hz,
@@ -277,15 +290,19 @@ fn check_block_smoke(blk: &mut VirtIOBlock) -> bool {
 
 type DevBlocks = Vec<(String, Arc<dyn SharedBlockDevice>)>;
 
-fn shared_virtio(blk: VirtIOBlock) -> Arc<dyn SharedBlockDevice> {
+fn shared_virtio(blk: VirtIOBlock, bcache_blocks: usize) -> Arc<dyn SharedBlockDevice> {
     let ro = blk.read_only();
-    Arc::new(MutexBlockDevice::new(blk, ro))
+    Arc::new(CachedBlockDevice::new(blk, ro, bcache_blocks).expect("init block cache"))
 }
 
-fn disk_nodes(vda: Arc<dyn SharedBlockDevice>, extra: Option<VirtIOBlock>) -> DevBlocks {
+fn disk_nodes(
+    vda: Arc<dyn SharedBlockDevice>,
+    extra: Option<VirtIOBlock>,
+    bcache_blocks: usize,
+) -> DevBlocks {
     let mut blocks = vec![("vda".to_string(), vda)];
     let vda2 = if let Some(blk) = extra {
-        let vdb = shared_virtio(blk);
+        let vdb = shared_virtio(blk, bcache_blocks);
         blocks.push(("vdb".to_string(), vdb.clone()));
         probe_mbr_partition(&vdb, 1)
             .ok()
@@ -295,13 +312,17 @@ fn disk_nodes(vda: Arc<dyn SharedBlockDevice>, extra: Option<VirtIOBlock>) -> De
     } else {
         let sparse = SparseBlockDevice::new(67_072, 8_192);
         let formatted = Fat32Fs::format(sparse).expect("format fallback /dev/vda2 failed");
-        Arc::new(MutexBlockDevice::new(formatted, false))
+        Arc::new(
+            CachedBlockDevice::new(CountingBlockDevice::new(formatted), false, 0)
+                .expect("init fallback vda2 cache"),
+        )
     };
     blocks.push(("vda2".to_string(), vda2));
     blocks
 }
 
 fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_kib: u64) {
+    let sys_blocks = blocks.clone();
     vfs.mount(
         "/dev",
         Arc::new(
@@ -319,6 +340,8 @@ fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_ki
         }))),
     )
     .expect("mount /proc");
+    vfs.mount("/sys", Arc::new(SysFs::new(sys_blocks)))
+        .expect("mount /sys");
     let clock = vfs.clock();
     vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, clock)))
         .expect("mount /tmp");
@@ -329,12 +352,13 @@ fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_ki
 fn run_ext4_root(
     blk: VirtIOBlock,
     extra_disk: Option<VirtIOBlock>,
+    bcache_blocks: usize,
     total_kib: u64,
     bootargs: &str,
     frequency: u64,
 ) {
     let clock = FsClock::new(kernel_fs_timespec);
-    let root_disk = shared_virtio(blk);
+    let root_disk = shared_virtio(blk, bcache_blocks);
     let ro = root_disk.read_only();
     let fs = Arc::new(Ext4Filesystem::new(
         Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk.clone()), clock, ro)
@@ -344,10 +368,15 @@ fn run_ext4_root(
     let vda: Arc<dyn SharedBlockDevice> = if ro {
         root_disk
     } else {
-        Arc::new(MutexBlockDevice::new(ArcBlockDevice(root_disk), true))
+        Arc::new(ReadOnlySharedBlockDevice(root_disk))
     };
     let vfs = Vfs::with_clock_and_root_device(fs.clone(), clock, Some(&vda));
-    mount_boot_filesystems(&vfs, disk_nodes(vda, extra_disk), bootargs, total_kib);
+    mount_boot_filesystems(
+        &vfs,
+        disk_nodes(vda, extra_disk, bcache_blocks),
+        bootargs,
+        total_kib,
+    );
     run_ext4_init(&vfs, bootargs, frequency);
     vfs.umount_all_non_root().expect("unmount submounts");
     vfs.sync_all().expect("sync root");
@@ -357,6 +386,7 @@ fn run_ext4_root(
 fn boot_cpio_rootfs(
     mut disks: impl Iterator<Item = VirtIOBlock>,
     words: &[String],
+    bcache_blocks: usize,
     bootargs: &str,
     total_kib: u64,
     frequency: u64,
@@ -366,9 +396,13 @@ fn boot_cpio_rootfs(
     vfs.set_mode("/", "/", false, 0o755)
         .expect("set rootfs mode");
     unpack_newc_cpio(&vfs, ROOTFS_CPIO).expect("unpack rootfs.cpio");
-    let blocks = disks
-        .next()
-        .map_or_else(Vec::new, |blk| disk_nodes(shared_virtio(blk), disks.next()));
+    let blocks = disks.next().map_or_else(Vec::new, |blk| {
+        disk_nodes(
+            shared_virtio(blk, bcache_blocks),
+            disks.next(),
+            bcache_blocks,
+        )
+    });
     mount_boot_filesystems(&vfs, blocks, bootargs, total_kib);
     let mut parts = words.splitn(2, |word| word == "--");
     let options = parts.next().unwrap_or_default();
@@ -440,7 +474,7 @@ fn launch_init(
 }
 
 fn reset_init_environment(vfs: &Vfs) -> Result<(), FsError> {
-    vfs.umount_mounts_except(&["/", "/dev", "/proc", "/tmp", "/dev/shm"])?;
+    vfs.umount_mounts_except(&["/", "/dev", "/proc", "/sys", "/tmp", "/dev/shm"])?;
     vfs.umount("/dev/shm")?;
     vfs.umount("/tmp")?;
     let clock = vfs.clock();

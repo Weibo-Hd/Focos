@@ -1532,6 +1532,56 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(57, d2 as usize, 0, 0), 0);
     assert_eq!(syscall(261, [0, 7, old_lim.as_ptr() as usize, 0, 0, 0]), 0);
 
+    // 普通文件越过文件大小限制只写到边界，下次写入收到 SIGXFSZ。
+    let child = fork();
+    if child == 0 {
+        let set_limit = |resource, soft, hard| {
+            let limit = [soft, hard];
+            assert_eq!(call(164, resource, limit.as_ptr() as usize, 0), 0);
+        };
+        let mmap = |prot| syscall(222, [0, 4096, prot, 0x22, usize::MAX, 0]);
+        set_limit(9, 0usize, usize::MAX);
+        assert_eq!(mmap(0), -12);
+        set_limit(9, usize::MAX, usize::MAX);
+        set_limit(2, 0, usize::MAX);
+        assert_eq!(mmap(3), -12);
+        let readonly = mmap(1);
+        assert!(readonly > 0);
+        assert_eq!(call(226, readonly as usize, 4096, 3), -12);
+        assert_eq!(call(215, readonly as usize, 4096, 0), 0);
+
+        let fd = call(279, c"fsize".as_ptr() as usize, 0, 0);
+        assert!(fd >= 0);
+        let fd = fd as usize;
+        assert_eq!(call(46, fd, 8, 0), 0);
+        set_limit(1, 3, usize::MAX);
+        assert_eq!(call(46, fd, 5, 0), 0); // 缩小文件允许仍高于限制。
+        assert_eq!(write(fd, b"12345"), 3);
+        write(fd, b"4");
+        exit(99);
+    }
+    assert_eq!(wait(child), 25);
+
+    let child = fork();
+    if child == 0 {
+        let limit = [1usize, 1];
+        assert_eq!(call(164, 6, limit.as_ptr() as usize, 0), 0);
+        assert_eq!(call(146, 12345, 0, 0), 0);
+        assert_eq!(call(220, 17, 0, 0), -11);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+
+    for (hard, signal) in [(usize::MAX, 24), (0, 9)] {
+        let child = fork();
+        if child == 0 {
+            let limit = [0usize, hard];
+            assert_eq!(call(164, 0, limit.as_ptr() as usize, 0), 0);
+            exit(99);
+        }
+        assert_eq!(wait(child), signal);
+    }
+
     // 4. System V 共享内存（父子共享并随 IPC_RMID + shmdt 完整回收）。
     let shmid = call(194, 0, 4096, 0o600);
     assert!(shmid > 0);
@@ -1604,9 +1654,25 @@ fn check_m2_runtime_extras() {
 
     // 6. 复核边界：mlock(PROT_NONE)/未映射返回 -ENOMEM、shmat 重叠返回 -EINVAL、
     //    munmap 同步清理 SHM 附着、dup 无效 fd 返回 -EBADF、TmpFs 同目录重命名覆盖目录 nlink。
+    let check_vm_lck = |path: &core::ffi::CStr, expected: &str| {
+        let fd = call(56, CWD, path.as_ptr() as usize, 0);
+        assert!(fd >= 0);
+        let mut buf = [0; 256];
+        let len = read(fd as usize, &mut buf);
+        assert!(len > 0);
+        assert!(
+            core::str::from_utf8(&buf[..len as usize])
+                .unwrap()
+                .contains(expected)
+        );
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+    };
     let prot_none = syscall(222, [0, 4096, 0, 0x22, usize::MAX, 0]) as usize;
-    assert_eq!(call(228, prot_none, 4096, 0), 0);
+    assert_eq!(call(228, prot_none, 4096, 0), -12);
+    check_vm_lck(c"/proc/self/status", "\nVmLck:\t4 kB\n");
+    assert_eq!(syscall(284, [prot_none, 4096, 1, 0, 0, 0]), 0);
     assert_eq!(call(229, prot_none, 4096, 0), 0);
+    check_vm_lck(c"/proc/1/status", "\nVmLck:\t0 kB\n");
     assert_eq!(call(215, prot_none, 4096, 0), 0);
     assert_eq!(call(228, prot_none, 4096, 0), -12); // -ENOMEM
     let shmid2 = call(194, 0, 4096, 0o600);

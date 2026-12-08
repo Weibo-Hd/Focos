@@ -29,6 +29,14 @@ pub(super) struct FilePage {
 }
 
 impl FilePage {
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub fn file(&self) -> Arc<OpenFileDescription> {
+        self.state.borrow().file.clone()
+    }
+
     fn load(file: &Arc<OpenFileDescription>, offset: u64, size: u64) -> Result<Self> {
         let frame = mm::alloc_frame().ok_or(ENOMEM)?;
         let valid = size.saturating_sub(offset).min(PAGE_SIZE as u64) as usize;

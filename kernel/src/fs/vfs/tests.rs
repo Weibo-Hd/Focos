@@ -892,6 +892,7 @@ fn proc_formats_task_status_and_stat() {
                 uid: [10, 11, 12, 11],
                 gid: [20, 21, 22, 21],
                 groups: Arc::from([100, 200, 200]),
+                vm_lck_kib: 12,
                 threads: 2,
             })
         }
@@ -908,7 +909,7 @@ fn proc_formats_task_status_and_stat() {
     };
     let expected = concat!(
         "Name:\tworker\nState:\tS (sleeping)\nTgid:\t42\nPid:\t42\nPPid:\t3\n",
-        "Uid:\t10\t11\t12\t11\nGid:\t20\t21\t22\t21\nGroups:\t100 200 200 \nThreads:\t2\n",
+        "Uid:\t10\t11\t12\t11\nGid:\t20\t21\t22\t21\nGroups:\t100 200 200 \nVmLck:\t12 kB\nThreads:\t2\n",
     );
     assert_eq!(read("/proc/self/status"), expected);
     assert_eq!(read("/proc/42/status"), expected);
@@ -1520,4 +1521,24 @@ fn non_bind_remount_to_read_only_syncs_backend_and_preserves_flags_on_error() {
     vfs.remount_mount_as("/", "/mnt", false, false, &root)
         .unwrap();
     assert_eq!(fs.syncs.load(Ordering::SeqCst), 2);
+}
+
+/// `/dev/null` 必须报真实的设备号：glibc 的 `daemon()` 会 `fstat` 它并比对
+/// `st_rdev == gnu_dev_makedev(1, 3)`，对不上就返回 ENODEV。
+#[test]
+fn devfs_char_devices_report_real_rdev() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+        .unwrap();
+    let null = vfs.stat("/", "/dev/null", false).unwrap();
+    assert_eq!(null.kind, crate::fs::NodeKind::CharDevice);
+    assert_eq!(null.rdev, (1 << 8) | 3, "/dev/null 应该是 1:3");
+    let zero = vfs.stat("/", "/dev/zero", false).unwrap();
+    assert_eq!(zero.rdev, (1 << 8) | 5, "/dev/zero 应该是 1:5");
+    // 普通文件没有设备号。
+    let root = vfs.stat("/", "/", false).unwrap();
+    assert_eq!(root.rdev, 0);
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
 }

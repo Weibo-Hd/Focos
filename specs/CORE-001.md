@@ -12,9 +12,9 @@
 - 创建目录或链接时，目标名字可以位于符号链接指向的父目录中。已有末级链接时，`mkdirat("link/")` 返回 `-EEXIST`，保留链接及其目标。`readlinkat` 在调用任务当前的 `MountNamespace` 中解析符号链接，按缓冲区大小返回原始链接内容。
 - 定时器 `ITIMER_REAL` 到期向进程投递 `SIGALRM`。`kill` 可向进程或进程组发信号。`rt_sigreturn` 从用户信号帧恢复寄存器、浮点状态及信号掩码。处理函数可使用备用栈，阻塞的休眠在信号处理后返回 `-EINTR` 和剩余时长。`ppoll` 和 `pselect6` 被中断时回写可写的剩余时长。父进程可以用 `wait4` 各观察一次停止、继续和退出，`SA_NOCLDSTOP` 可关闭前两种状态的信号通知。
 - 同一进程内的线程各有线程号、TLS、信号掩码和用户栈。用户栈初始预分配 32 KiB，缺页时按需扩展至 `RLIMIT_STACK`（默认 8 MiB）。按 `clone` 标志共享地址空间、文件描述符、工作目录和信号处理方式。线程退出时清零子线程号并唤醒等待者，整个进程结束后父进程才可回收退出记录。`futex` 支持比较后等待、唤醒、位掩码和重排队，超时返回 `-ETIMEDOUT`。线程可登记、查询健壮锁链表；持锁线程退出时，等待者可观察到持有者死亡。优先级继承操作返回 `-ENOSYS`。
-- 进程资源与调度接口支持全部 16 项 `RLIMIT_*`、`getsid`/`setsid`、`syslog`、`clock_getres`、`clock_nanosleep`（含 `TIMER_ABSTIME`）、`mlock`/`mlockall`、`mremap`、`madvise`、`waitid`、`close_range`、`renameat2(RENAME_NOREPLACE)`、`mount tmpfs`（含 `MS_RDONLY`）、`ITIMER_REAL`/`ITIMER_VIRTUAL`/`ITIMER_PROF`、`rt_sigqueueinfo`、单核调度策略/优先级与亲和性（`sched_*`/`sched_rr_get_interval`/`sched_getattr`/`sched_setattr`）、进程凭据（`set*uid`/`set*gid`/`getres*id`）、`O_PATH`、`prctl`、`sysinfo`、`flock`、跨进程 `fcntl(F_GETLK/F_SETLK/F_SETLKW)` 字节范围锁（`F_SETLKW` 冲突时阻塞等待并在锁释放后唤醒，支持信号中断 `-EINTR`、死锁环 `-EDEADLK` 及 `close`/`close_range`/`dup3`/`execve(FD_CLOEXEC)`/退出释放）、`fadvise64`、`memfd_create`、`sendfile`、`copy_file_range`、`execve` 空 `argv` 兜底、System V 共享内存（`shmget`/`shmat`/`shmdt`/`shmctl`）、本地全双工 `socketpair(AF_UNIX)`、`/dev/rtc0`/`/dev/misc/rtc`（`RTC_RD_TIME`）、`/dev/urandom`/`/dev/random`，以及 `/proc/cmdline`、按调用任务 `MountNamespace` 实时生成的 `/proc/mounts` 与 `/proc/self/mounts`、`/proc/cpuinfo`、`/proc/sys/kernel/{pid_max,ngroups_max}`、`/proc/self/{stat,status,exe,fd/<n>}` 动态视图；`/etc/passwd` 与 `/etc/group` 作为普通文件由根文件系统提供，不在 `ProcFs` 或内核路径层伪造。
+- 进程资源与调度接口可读取和设置全部 16 项 `RLIMIT_*`、`getsid`/`setsid`、`syslog`、`clock_getres`、`clock_nanosleep`（含 `TIMER_ABSTIME`）、`mlock`/`mlock2`/`munlock`/`mlockall`/`munlockall`、`mremap`、`madvise`、`waitid`、`close_range`、`renameat2(RENAME_NOREPLACE)`、`mount tmpfs`（含 `MS_RDONLY`）、`ITIMER_REAL`/`ITIMER_VIRTUAL`/`ITIMER_PROF`、`rt_sigqueueinfo`、单核调度策略/优先级与亲和性（`sched_*`/`sched_rr_get_interval`/`sched_getattr`/`sched_setattr`）、进程凭据（`set*uid`/`set*gid`/`getres*id`）、`O_PATH`、`prctl`、`sysinfo`、`flock`、跨进程 `fcntl(F_GETLK/F_SETLK/F_SETLKW)` 字节范围锁（`F_SETLKW` 冲突时阻塞等待并在锁释放后唤醒，支持信号中断 `-EINTR`、死锁环 `-EDEADLK` 及 `close`/`close_range`/`dup3`/`execve(FD_CLOEXEC)`/退出释放）、`fadvise64`、`memfd_create`、`sendfile`、`copy_file_range`、`execve` 空 `argv` 兜底、System V 共享内存（`shmget`/`shmat`/`shmdt`/`shmctl`）、本地全双工 `socketpair(AF_UNIX)`、`/dev/rtc0`/`/dev/misc/rtc`（`RTC_RD_TIME`）、`/dev/urandom`/`/dev/random`，以及 `/proc/cmdline`、按调用任务 `MountNamespace` 实时生成的 `/proc/mounts` 与 `/proc/self/mounts`、`/proc/cpuinfo`、`/proc/sys/kernel/{pid_max,ngroups_max}`、`/proc/self/{stat,status,exe,fd/<n>}` 动态视图；`/etc/passwd` 与 `/etc/group` 作为普通文件由根文件系统提供，不在 `ProcFs` 或内核路径层伪造。
 - 单核就绪等级从高到低为 `SCHED_DEADLINE` 占位桶、`SCHED_FIFO`/`SCHED_RR` 实时等级 99 到 1、`SCHED_OTHER`/`SCHED_BATCH`、`SCHED_IDLE`。同一实时优先级的 FIFO 和 RR 共用队列。高优先级任务就绪或当前任务主动降级使就绪队列出现更高等级任务时，可在时钟中断或系统调用返回前抢占，被抢占的运行任务排入自身当前等级队首。修改已在就绪队列中等待任务的策略或优先级时，排入新等级队尾。FIFO 不按时间片轮转，RR 的时间片为 10 ms，耗尽后排到同级队尾。`sched_yield` 也排到同级队尾，低等级任务仍须等待。
-- 父任务设置 `SCHED_RESET_ON_FORK` 后，子任务以 `SCHED_OTHER` 和优先级 0 启动，子任务的标志清零。非 root 只能修改同用户任务，不能清除已设置的标志，也不能把 `SCHED_IDLE` 提升到其他策略。实时优先级受调用者的 `RLIMIT_RTPRIO` 软限制约束，PID 1 的软硬限制均为 0，子进程继承。非 root 不能提高资源硬限制。权限按有效用户 ID（`euid`）简化处理。当前未实现 `CAP_SYS_NICE`、Linux 安全模块（LSM）、多核调度或 CFS nice 权重。Deadline 支持参数校验、回读与队列位置。周期传 0 时以截止时长为周期，目前尚无截止时间排序或带宽节流。
+- 父任务设置 `SCHED_RESET_ON_FORK` 后，子任务以 `SCHED_OTHER` 和优先级 0 启动，子任务的标志清零。非 root 只能修改同用户任务，不能清除已设置的标志，也不能把 `SCHED_IDLE` 提升到其他策略。非 root 设置 `SCHED_FIFO` 或 `SCHED_RR` 时，使用目标任务的 `RLIMIT_RTPRIO` 软限制。软限制为 0 时，进入实时策略或在 FIFO 与 RR 之间切换均返回 `-EPERM`。已采用实时策略的任务即使降低了软限制，也可在同一策略下保持或降低优先级。软限制大于 0 时，也可在不提高优先级的情况下切换 FIFO 与 RR。提高优先级时，新值超过软限制则返回 `-EPERM`。PID 1 的 `RLIMIT_RTPRIO` 软硬限制均为 0，子进程继承。非 root 不能提高资源硬限制。权限按有效用户 ID（`euid`）简化处理。当前未实现 `CAP_SYS_NICE`、Linux 安全模块（LSM）、多核调度或 CFS nice 权重。Deadline 支持参数校验、回读与队列位置。周期传 0 时以截止时长为周期，目前尚无截止时间排序或带宽节流。
 - `syslog` 读取 16 KiB 静态内核环形日志，`READ`/`SIZE_UNREAD` 共用消费游标，`READ_ALL`/`READ_CLEAR`/`CLEAR` 使用独立清屏游标。当前采用基于 `euid` 的简化凭据模型（对齐 `dmesg_restrict=0` 参考环境，未实现 `CAP_SYSLOG` capability 或 LSM 钩子）：`euid != 0` 仅可调用 `READ_ALL` 和 `SIZE_BUFFER`，其余操作优先返回 `-EPERM`。
 - 普通文件的共享映射（`MAP_SHARED`）按 inode 和文件偏移共享页。对同一页的改动可由其他映射、子进程和文件描述符看见。关闭描述符后映射仍有效，`msync`、`fsync` 和 `munmap` 写回有效字节。访问文件末尾以外的整页产生 `SIGBUS`，只读描述符不能创建可写共享映射。
 - ELF 按程序头从文件直接读入目标页，文件可以大于内核堆，也可以省略节表。代码与可写数据共享的页先允许重定位，首次取指时仅将该页切成只读可执行，之后写该页会触发异常。动态解释器按 ELF `PT_INTERP` 在当前任务 `MountNamespace` 的 VFS 中直接解析并放入空闲对齐区间，内核不包含任何针对 `/musl`、`/glibc` 或 `/bin/bash` 的路径回退逻辑；比赛镜像的每组运行环境（私有 `/tmp`、`/dev/shm`、`/var/tmp` `tmpfs` 以及 `/lib`、`/bin` 目录与单文件 `MS_BIND`）均由静态 `no_std` 用户态 `/sbin/runner` 在独立 `CLONE_NEWNS` 子进程中显式构建并通过 `/bin/sh` 启动 POSIX 脚本，只读回退如实记录且拒绝将写需求测例误判通过。
@@ -42,6 +42,25 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 - FAT32（`vfat`）没有磁盘 UID/GID 字段，始终报告挂载默认属主 `0:0`。可写挂载接受 `chown(-1,-1)` 和 `chown(0,0)`，跨 ID 返回 `-EPERM`，只读挂载返回 `-EROFS`。目录权限允许时，非 root 可创建条目，重挂载后仍读到 `0:0`。`dmask` 可指定该挂载的目录权限掩码，默认 `022`。
 - 兼容范围采用 `fsuid == euid` 和 `fsgid == egid`，未实现独立 `setfsuid`/`setfsgid`。两项安全策略为固定值，暂无 `/proc/sys` 配置接口。特权检查按 `euid == 0` 简化，未实现 Linux Capabilities 或 Linux 安全模块（LSM）。
 
+## 锁页与资源限制
+
+- `mlock` 和 `munlock` 按页向外取整。空长度成功，范围含未映射页时返回 `-ENOMEM`。重叠锁页只计一次，局部解锁和 `munmap` 扣减计数。`/proc/self/status` 和 `/proc/<pid>/status` 的 `VmLck` 以 KiB 报告锁定虚拟区间，显示单位为 `kB`。
+- `mlock` 主动分配懒页并拆分可写的写时复制页。直接锁定 `PROT_NONE` 页时，返回 `-ENOMEM` 并保留锁定状态。`mlock2(MLOCK_ONFAULT)` 当场计入额度，访问时再处理缺页。未知标志返回 `-EINVAL`。`mprotect` 保留锁定状态，`mremap` 移动或伸缩时更新锁页计数。对锁定页执行 `MADV_DONTNEED` 返回 `-EINVAL`。
+- `mlockall(MCL_CURRENT)` 锁定当前映射，包含 `PROT_NONE` 页。可组合 `MCL_FUTURE` 锁定随后创建的映射和新增堆页，或组合 `MCL_ONFAULT` 延迟缺页分配。零、未知位和单独的 `MCL_ONFAULT` 返回 `-EINVAL`。只设 `MCL_FUTURE` 保留原锁，省略 `MCL_FUTURE` 清除此设置。`munlockall`、独立地址空间的 `fork` 子进程及成功的 `execve` 均从无锁且未设置 `MCL_FUTURE` 的状态继续。
+- `prlimit64` 可读旧值并设置新值。软限制大于硬限制返回 `-EINVAL`，非 root 提高硬限制返回 `-EPERM`。资源限额随 `fork` 复制，成功 `execve` 保留。
+
+| 限制 | 强制行为 |
+| --- | --- |
+| `RLIMIT_MEMLOCK` | 有效 UID 为 0 时豁免。非 root 的软限制为零时，锁定请求返回 `-EPERM`，包括空长度和未映射地址。解锁仍可执行。显式锁页超额返回 `-ENOMEM`。锁定映射扩容及 `MCL_FUTURE` 下的新映射超额返回 `-EAGAIN`，`brk` 返回原值。 |
+| `RLIMIT_AS` | 按虚拟映射字节记账，也限制 root。`mmap`、`mremap` 扩容超额返回 `-ENOMEM`，`MAP_FIXED` 替换时扣除被替换区间。`brk` 扩容失败返回原值，超额栈增长触发 `SIGSEGV`。 |
+| `RLIMIT_DATA` | 限制堆和私有可写映射。超额的 `mmap`、`mremap` 扩容及将私有只读映射改为可写的 `mprotect` 返回 `-ENOMEM`，`brk` 返回原值。私有只读和共享可写映射可通过本项检查。 |
+| `RLIMIT_FSIZE` | 普通文件写入跨过上限时，只写可容纳的字节。起始偏移已到上限时，非空写入返回 `-EFBIG` 并送达 `SIGXFSZ`。追加模式按文件末尾检查。零长度写入、管道和字符设备写入不受此限。超额扩长的截断返回 `-EFBIG` 并送达 `SIGXFSZ`，缩短到仍高于上限的位置和可写 `open(O_TRUNC)` 均允许。`copy_file_range` 在上限处结束本次部分传输。`sendfile` 仍有数据需要写入时，返回已经传输的字节数并送达 `SIGXFSZ`。 |
+| `RLIMIT_NPROC` | 按真实 UID 统计任务、线程及待回收的僵尸进程。`fork` 或 `clone` 超额返回 `-EAGAIN`。回收僵尸后释放名额。真实或有效 UID 为 0 时豁免。 |
+| `RLIMIT_CPU` | 按线程组累计用户态和内核态 CPU 时间。达到软限制时送达 `SIGXCPU`（软限制小于硬限制时将可回读软限制递增至下一秒），继续运行时按累计 CPU 秒再次送达。达到硬限制时优先送达 `SIGKILL`。 |
+| `RLIMIT_RTPRIO` | 有效 UID 为 0 的调用者豁免。非 root 使用目标任务的软限制。软限制为 0 时禁止进入或切换实时策略；提高优先级且新值超出软限制时返回 `-EPERM`。已处于实时策略时可在同策略下保持或降低优先级（软限制大于 0 时也可在不高于当前优先级的范围内切换 FIFO 与 RR）。 |
+
+`RLIMIT_CORE`、`RLIMIT_RSS`、`RLIMIT_LOCKS`、`RLIMIT_SIGPENDING`、`RLIMIT_MSGQUEUE`、`RLIMIT_NICE` 和 `RLIMIT_RTTIME` 当前只保存和回读数值。相应的 core dump、RSS 限制、锁计数、待处理信号配额、POSIX 消息队列、nice 权限限制和实时 CPU 配额尚未接入强制执行。
+
 ## 怎样验收
 
 | 入口 | 可观察结果 |
@@ -51,6 +70,7 @@ UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单�
 | `python3 -B scripts/sched_diff_smoke.py --linux-kernel <RISC-V Linux Image>` | 同一静态 ELF 在两套单核 QEMU 中输出一致的调度顺序、权限和 ABI 结果。串口和差分证据写入 `target/evidence/sched-diff/`。 |
 | `python3 -B scripts/mountns_diff_smoke.py --linux-kernel <RISC-V Linux Image> [--image <比赛盘>]` | 同一静态 ELF 在 FocOS 与参考 Linux 上验证 39 项 `MountNamespace`、目录/单文件 `MS_BIND`、历史 `fd` 存活与脚本负例（`0` 差异），并在两套内核上双顺序（`musl,glibc` 与 `glibc,musl`）运行同一静态 `/sbin/runner`，同时核对普通 FHS Ext4 根卷与只读回退诚实失败；证据写入 `target/evidence/mountns-diff/`。 |
 | `python3 -B scripts/creds_dac_diff_smoke.py --linux-kernel <RISC-V Linux Image>` | 同一静态 ELF 在 FocOS 与参考 Linux 上逐项比较 64 项凭据（含非 root `memfd_create` 属主与权限）、执行（含 `PT_INTERP` 与 `AT_UID..AT_SECURE`）与 tmpfs/Ext4 文件权限契约。Linux 侧设置并回读 `fs.protected_regular=1` 与 `fs.suid_dumpable=0`，有需要时用 `--linux-modules <目录>` 提供与镜像匹配的 Ext4 和 VirtIO 模块。逐项结果写入 `target/evidence/creds-dac-diff/`。参考 Linux `6.18.63-0-lts` 实测 64/64，零差异。该参考镜像缺少 vfat 支持，FAT32 由 Rust 单测与 `process_smoke.py` 验证。 |
+| `python3 -B scripts/mlock_rlimit_diff_smoke.py --linux-kernel <RISC-V Linux Image>` | 同一静态 ELF 在单核 QEMU 中逐项比较 54 个独立子进程用例，覆盖锁页、七项资源限制、私有绑定目录及自定义 `PT_INTERP`。FocOS 以 `root=/dev/vda init=/init` 启动可写标准 FHS Ext4 根卷。init 退出码为 0，根卷和工作盘均通过 `e2fsck -fn`，宿主从根卷回读写入文件。用 `--linux-modules <目录>` 指定参考模块，用 `--out <目录>` 覆盖默认证据目录 `target/evidence/mlock-rlimit-diff/`。 |
 | 固定比赛盘的 `process_smoke.py --image` | 两套 BusyBox 的 `while read` 都从管道逐行输出 `one`、`two`。加 `--groups basic busybox lua` 可运行三组子用例，配合 `--judge-dir` 核对成绩。basic 显式用 shell 读取内层脚本。Lua 另行创建、写入并重开文件核对字节。 |
 | 官方入口 `scripts/official_test.py` | 保留原版外层脚本和完整串口。结合 #4 内存、#7 VFS、#22 Ext4、#23 运行时联调后，复查实际执行的子用例。 |
 

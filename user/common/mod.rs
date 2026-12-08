@@ -1,4 +1,4 @@
-//! RISC-V Linux ABI helpers shared by the two standalone binaries.
+//! RISC-V Linux ABI helpers shared by standalone binaries.
 #![allow(dead_code)] // Each binary uses a different subset of the shared ABI.
 
 pub mod fs;

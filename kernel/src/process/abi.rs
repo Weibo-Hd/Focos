@@ -152,6 +152,7 @@ pub mod nr {
     pub const RENAMEAT2: usize = 276;
     pub const GETRANDOM: usize = 278;
     pub const MEMFD_CREATE: usize = 279;
+    pub const MLOCK2: usize = 284;
     pub const COPY_FILE_RANGE: usize = 285;
     pub const STATX: usize = 291;
     pub const CLOSE_RANGE: usize = 436;
@@ -184,6 +185,8 @@ pub const MAP_STACK: usize = 0x20000;
 
 pub const SIGKILL: usize = 9;
 pub const SIGSTOP: usize = 19;
+pub const SIGXCPU: usize = 24;
+pub const SIGXFSZ: usize = 25;
 pub const UNMASKABLE_SIGNALS: u64 = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1));
 pub const SA_NOCLDWAIT: usize = 2;
 pub const SA_NOCLDSTOP: usize = 1;
@@ -194,3 +197,18 @@ pub const SA_NODEFER: usize = 0x4000_0000;
 pub const SA_RESETHAND: usize = 0x8000_0000;
 pub const SUPPORTED_SA_FLAGS: usize =
     SA_NOCLDSTOP | SA_NOCLDWAIT | SA_SIGINFO | SA_ONSTACK | SA_RESTART | SA_NODEFER | SA_RESETHAND;
+
+pub const MLOCK_ONFAULT: usize = 1;
+pub const MCL_CURRENT: usize = 1;
+pub const MCL_FUTURE: usize = 2;
+pub const MCL_ONFAULT: usize = 4;
+
+pub const RLIMIT_CPU: usize = 0;
+pub const RLIMIT_FSIZE: usize = 1;
+pub const RLIMIT_DATA: usize = 2;
+pub const RLIMIT_STACK: usize = 3;
+pub const RLIMIT_NPROC: usize = 6;
+pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_MEMLOCK: usize = 8;
+pub const RLIMIT_AS: usize = 9;
+pub const RLIMIT_RTPRIO: usize = 14;

@@ -47,6 +47,24 @@ impl ConsoleIo for NullConsole {
     }
 }
 
+/// 字符设备号，按 glibc 的 `gnu_dev_makedev` 编码：`(major & 0xfff) << 8 | (minor & 0xff)`。
+/// glibc 的 `daemon()` 会打开 `/dev/null` 再 `fstat` 比对 `st_rdev == makedev(1, 3)`，
+/// 对不上就返回 `ENODEV`，所以这里必须给真实设备号。
+fn dev_rdev(ino: u64) -> u64 {
+    const fn make(major: u64, minor: u64) -> u64 {
+        ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & !0xff) << 12)
+    }
+    match ino {
+        DEV_NULL_INO => make(1, 3),
+        DEV_ZERO_INO => make(1, 5),
+        DEV_RANDOM_INO => make(1, 8),
+        DEV_URANDOM_INO => make(1, 9),
+        DEV_CONSOLE_INO => make(5, 1),
+        DEV_RTC_INO => make(10, 135),
+        _ => 0,
+    }
+}
+
 /// `/dev` 伪文件系统：提供 `null`、`zero`、`console`、`tty`、`rtc0`/`misc/rtc`、`urandom`/`random` 及注册的块设备节点。
 pub struct DevFs {
     console: Arc<dyn ConsoleIo>,
@@ -96,6 +114,7 @@ impl DevFs {
             ino,
             kind,
             mode,
+            rdev: dev_rdev(ino),
             uid: 0,
             gid: 0,
             nlink: if kind == NodeKind::Directory { 2 } else { 1 },
@@ -447,6 +466,7 @@ pub struct ProcTaskStatus {
     pub uid: [u32; 4],
     pub gid: [u32; 4],
     pub groups: Arc<[u32]>,
+    pub vm_lck_kib: u64,
     pub threads: usize,
 }
 
@@ -465,7 +485,12 @@ impl ProcTaskStatus {
                 write!(text, "{gid} ").unwrap();
             }
         }
-        writeln!(text, "\nThreads:\t{}", self.threads).unwrap();
+        writeln!(
+            text,
+            "\nVmLck:\t{} kB\nThreads:\t{}",
+            self.vm_lck_kib, self.threads
+        )
+        .unwrap();
         text
     }
 
@@ -545,7 +570,7 @@ impl ProcFs {
                 |status| status.render_stat(),
             )),
             PROC_SELF_STATUS_INO => Ok(self.provider.self_status().map_or_else(
-                || "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nThreads:\t1\n".into(),
+                || "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nVmLck:\t0 kB\nThreads:\t1\n".into(),
                 |status| status.render_status(),
             )),
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
@@ -571,7 +596,7 @@ impl ProcFs {
                     return Err(FsError::NotFound);
                 }
                 Ok(format!(
-                    "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nThreads:\t1\n"
+                    "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nVmLck:\t0 kB\nThreads:\t1\n"
                 ))
             }
             _ => Err(FsError::NotFound),
@@ -584,6 +609,7 @@ impl ProcFs {
             ino,
             kind,
             mode,
+            rdev: 0,
             uid: 0,
             gid: 0,
             nlink: if kind == NodeKind::Directory { 2 } else { 1 },

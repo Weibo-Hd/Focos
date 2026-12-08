@@ -2,6 +2,7 @@
 use super::Task;
 use crate::fs::{MountNamespace, ProcTaskStatus};
 use alloc::{collections::BTreeMap, string::String, sync::Arc};
+use core::sync::atomic::{AtomicU64, Ordering};
 use rand_chacha::{
     ChaCha20Rng,
     rand_core::{RngCore, SeedableRng},
@@ -16,6 +17,7 @@ pub(super) const STOPPED: &str = "T (stopped)";
 
 struct ProcSnapshot {
     status: ProcTaskStatus,
+    locked_bytes: Option<Arc<AtomicU64>>,
     mount_ns: Option<Arc<MountNamespace>>,
 }
 
@@ -33,8 +35,10 @@ impl ProcSnapshot {
                 uid: [creds.uid, creds.euid, creds.suid, creds.euid],
                 gid: [creds.gid, creds.egid, creds.sgid, creds.egid],
                 groups: creds.groups.clone(),
+                vm_lck_kib: 0,
                 threads,
             },
+            locked_bytes: Some(task.memory.borrow().locked_bytes_counter()),
             mount_ns: Some(task.mount_ns.clone()),
         }
     }
@@ -79,7 +83,14 @@ pub fn current_mount_namespace(pid: Option<u64>) -> Option<Arc<MountNamespace>> 
 }
 
 pub fn task_status(pid: Option<u64>) -> Option<ProcTaskStatus> {
-    query(pid, |entry| entry.status.clone())
+    query(pid, |entry| {
+        let mut status = entry.status.clone();
+        status.vm_lck_kib = entry
+            .locked_bytes
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Relaxed) / 1024);
+        status
+    })
 }
 
 pub(super) fn register_task(task: &Task) {
@@ -149,6 +160,7 @@ pub(super) fn mark_zombie(tgid: usize) {
         entry.status.pid = tgid as u64;
         entry.status.state = "Z (zombie)";
         entry.status.threads = 1;
+        entry.locked_bytes.take();
         entry.mount_ns.take()
     };
     drop(ns);

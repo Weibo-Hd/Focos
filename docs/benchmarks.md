@@ -1,6 +1,22 @@
 # 怎样做第一组性能图
 
-当前没有文件系统实测数据。先通过功能验收，再比较速度。
+已在 QEMU RISC-V（`128M`、单核、`VirtIO-MMIO`）打通公共写穿块缓存、控制器提交计数、静态 `/sbin/fatbench` 与绘图流水线（[PR #111](https://github.com/MindScrath/Focos/pull/111)，`e86fd20`）；**QEMU 结果不代表真板成绩**，VisionFive2 SD 真板 ≥7 轮对照待 `#2`/`#3`/`#6` 就绪后复跑。
+
+## 复现 QEMU 基线与重画图表
+
+```sh
+python3 -B scripts/fat32_cache_bench.py --out-dir docs/data/fat32-cache-qemu
+python3 -B scripts/plot_fat32_cache.py --input docs/data/fat32-cache-qemu/results.json --out-dir docs/figures
+```
+
+- **实验设置（`3f211cd`，`git_dirty=false`）**：`264 MiB` 标准 FAT32 裸卷（`512 B` 扇区、`4 KiB` 簇、`67,448` 簇，经 `fsck.vfat -n` 校验，每次运行后复核镜像 SHA-256 不变），测试文件 `/corpus.bin` 为 `4 MiB`（`1,024` 簇，从簇 `3` 起跨 **9 个 FAT 扇区** + `8,192` 个数据扇区）。每轮按固定种子 `0x202612080009cafe` 连续执行 `1,024` 次 `pread64(4 KiB)`，挂载并打开文件后向 `/sys/block/vda/reset` 写入 `cold` 清空块缓存与计数器，计时窗口内关闭串口输出。
+- **软件缓冲总预算**：`B0`（`focos.bcache=0`，同一 `BlockCache` 直通开关）公共缓存 `0 B`，仅含 `VirtIOBlock` 固定 virtqueue DMA 与中转缓冲 `8,721 B`（驱动缓存 `0 B`、预读 `0 B`）；`B1`（`512` 块写穿 LRU）数据预算 `256 KiB` + 槽位/哈希元数据 `16 KiB` = `272 KiB`，总软件缓冲预算 `287,249 B`（`280.52 KiB`）。
+- **QEMU 7 轮 AB/BA 交错对照中位数（IQR）**：
+  - `hot_random`（90% 落入 `128 KiB` 热点窗）：主机向控制器提交读请求从 `17,408` 降至 **`1,145`（`-93.42%`）**，命中率 `93.42%`，单请求 `p50` 从 `629.5 µs`（IQR `21.75`）降至 **`248.8 µs`（IQR `0.70`，`2.53x`）**。
+  - `uniform_random`（`4 MiB` 全文件均匀随机）：控制器读提交降至 **`7,713`（`-55.69%`）**，`p50` 从 `619.3 µs` 降至 **`393.8 µs`（`1.57x`）**；工作集为缓存的 `16` 倍，数据扇区命中仅约 `6%`，主要收益来自固定常驻的 `9` 个 FAT 扇区。
+  - `sequential`（`4 MiB` 单遍顺序流式读）：控制器读提交降至 **`8,201`（`-52.89%` = `9` 次 FAT 冷未命中 + `8,192` 次数据冷未命中）**，`p50` 从 `620.1 µs` 降至 **`406.3 µs`（`1.53x`）**，数据扇区命中 `0%` 且伴随 `7,689` 次无效逐出；容量从 `17` 块扩至 `1,024` 块时读提交恒为 `8,201` 无进一步收益。
+  - **容量消融与退化阈值（9 点 × 7 轮轮转）**：单次 `4 KiB` 读取依次访问 `9` 个 FAT 扇区与 `8` 个数据扇区（共 `17` 块）；当缓存容量 `4..=16` 块（`2..=8 KiB < 17` 块）时发生 **LRU 循环扫描抖动（命中率 `0.00%`，读提交仍为 `17,408`）**，且因哈希查找、逐出与块拷贝开销使三种负载在 `16` 块处的整轮耗时较 `B0` 全部退化约 `+14~20 ms`；跨过 **`17` 块（`8.5 KiB`）** 阈值后全部 `9` 个 FAT 扇区得以常驻，读提交阶跃下降 `52.89%`。
+- **原始数据与图表**：[results.json](data/fat32-cache-qemu/results.json) · [rounds.csv](data/fat32-cache-qemu/rounds.csv) · [B0/B1 对照图](figures/fat32-cache-qemu-comparison.svg) · [容量消融曲线](figures/fat32-cache-qemu-capacity-curve.svg)。真板串口日志捕获后可通过 `scripts/fat32_cache_bench.py --from-serial-log ...` 复用同一校验与绘图链路导入。
 
 ## 第一轮只比较缓存开关
 

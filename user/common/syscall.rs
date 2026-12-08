@@ -22,6 +22,7 @@ pub const O_RDWR: usize = 2;
 pub const O_WRONLY: usize = 1;
 pub const O_CREAT: usize = 0o100;
 pub const O_EXCL: usize = 0o200;
+pub const O_TRUNC: usize = 0o1000;
 pub const O_DIRECTORY: usize = 0o200000;
 pub const O_CLOEXEC: usize = 0o2000000;
 pub const S_IFMT: u32 = 0o170000;
@@ -33,6 +34,7 @@ pub const MS_BIND: usize = 4096;
 pub const MS_REC: usize = 16384;
 pub const MS_PRIVATE: usize = 1 << 18;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
+pub const CLOCK_MONOTONIC: usize = 1;
 pub const SIGCHLD: usize = 17;
 pub const SIGKILL: usize = 9;
 
@@ -163,6 +165,13 @@ pub fn write(fd: usize, buf: &[u8]) -> Result<usize> {
     call(64, [fd, buf.as_ptr() as usize, buf.len(), 0, 0])
 }
 
+pub fn pread64(fd: usize, buf: &mut [u8], offset: u64) -> Result<usize> {
+    call(
+        67,
+        [fd, buf.as_mut_ptr() as usize, buf.len(), offset as usize, 0],
+    )
+}
+
 pub fn fstatat(fd: usize, path: &CStr, stat: &mut Stat, flags: usize) -> Result<usize> {
     call(
         79,
@@ -210,6 +219,23 @@ pub fn nanosleep(request: &Timespec, remaining: Option<&mut Timespec>) -> Result
             0,
         ],
     )
+}
+
+pub fn clock_gettime(clock_id: usize, ts: &mut Timespec) -> Result<usize> {
+    call(113, [clock_id, ts as *mut Timespec as usize, 0, 0, 0])
+}
+
+pub fn monotonic_ns() -> Result<u64> {
+    let mut ts = Timespec::default();
+    clock_gettime(CLOCK_MONOTONIC, &mut ts)?;
+    let sec = u64::try_from(ts.sec).map_err(|_| EINVAL)?;
+    let nsec = u64::try_from(ts.nsec).map_err(|_| EINVAL)?;
+    if nsec >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    sec.checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(nsec))
+        .ok_or(EINVAL)
 }
 
 pub fn sched_yield() -> Result<usize> {

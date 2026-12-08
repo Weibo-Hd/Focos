@@ -35,6 +35,7 @@ fn main() {
             ("lib", 0o755),
             ("etc", 0o755),
             ("proc", 0o755),
+            ("sys", 0o755),
             ("dev", 0o755),
             ("tmp", 0o1777),
             ("var", 0o755),
@@ -42,12 +43,17 @@ fn main() {
             ("root", 0o700),
             ("mnt", 0o755),
             ("mnt/contest", 0o755),
+            ("mnt/fatbench", 0o755),
             ("musl", 0o755),
             ("glibc", 0o755),
         ] {
             rootfs.entry(name, 0o040000 | mode, &[]);
         }
-        for (name, path) in [("init", "sbin/init"), ("runner", "sbin/runner")] {
+        for (name, path) in [
+            ("init", "sbin/init"),
+            ("runner", "sbin/runner"),
+            ("fatbench", "sbin/fatbench"),
+        ] {
             let binary = out.join(name);
             compile_user(name, &target, &binary);
             let elf = fs::read(&binary).expect("read user ELF");
