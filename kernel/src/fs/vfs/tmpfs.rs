@@ -74,6 +74,7 @@ impl TmpNode {
             ino: self.ino,
             kind: self.kind(),
             mode: self.mode,
+            rdev: 0,
             uid: self.uid,
             gid: self.gid,
             nlink: self.nlink,

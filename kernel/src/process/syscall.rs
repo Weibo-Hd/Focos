@@ -1836,6 +1836,7 @@ impl Scheduler {
                     ino: 0x40000 + target.tgid as u64,
                     kind: NodeKind::Symlink,
                     mode: 0o120777,
+                    rdev: 0,
                     uid: target.creds.uid,
                     gid: target.creds.gid,
                     nlink: 1,
@@ -2529,6 +2530,7 @@ fn stat(task: &Task, address: usize, m: &Metadata) -> Result<()> {
     data[20..24].copy_from_slice(&u32::from(m.nlink).to_le_bytes());
     data[24..28].copy_from_slice(&m.uid.to_le_bytes());
     data[28..32].copy_from_slice(&m.gid.to_le_bytes());
+    data[32..40].copy_from_slice(&m.rdev.to_le_bytes());
     data[48..56].copy_from_slice(&m.size.to_le_bytes());
     data[56..60].copy_from_slice(&4096u32.to_le_bytes());
     data[64..72].copy_from_slice(&m.blocks.to_le_bytes());

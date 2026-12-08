@@ -51,6 +51,7 @@ fn map_stat(dev_id: u64, st: Ext4Stat) -> Metadata {
         ino: u64::from(st.ino),
         kind: map_kind(st.kind),
         mode: st.mode,
+        rdev: 0,
         uid: st.uid,
         gid: st.gid,
         nlink: st.nlink,

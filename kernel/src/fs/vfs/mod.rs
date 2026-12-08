@@ -129,6 +129,8 @@ pub struct Metadata {
     pub ino: u64,
     pub kind: NodeKind,
     pub mode: u16,
+    /// 字符/块设备的设备号，按 glibc 的 gnu_dev_makedev 编码。普通文件为 0。
+    pub rdev: u64,
     pub uid: u32,
     pub gid: u32,
     pub nlink: u16,
