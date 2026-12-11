@@ -1374,7 +1374,2052 @@ fn check_vfat_mount() {
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
     check_lazy_anon_mmap();
     check_proc_file_pipe_primitives();
+    check_event_timer_epoll_posix_timers();
     check_m2_runtime_extras();
+}
+
+fn check_event_timer_epoll_posix_timers() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EpollEvent {
+        events: u32,
+        _pad: u32,
+        data: u64,
+    }
+    const _: () = assert!(core::mem::size_of::<EpollEvent>() == 16);
+    const _: () = assert!(core::mem::offset_of!(EpollEvent, events) == 0);
+    const _: () = assert!(core::mem::offset_of!(EpollEvent, data) == 8);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    const _: () = assert!(core::mem::size_of::<Timespec>() == 16);
+    const _: () = assert!(core::mem::offset_of!(Timespec, tv_nsec) == 8);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Itimerspec {
+        it_interval: Timespec,
+        it_value: Timespec,
+    }
+    const _: () = assert!(core::mem::size_of::<Itimerspec>() == 32);
+    const _: () = assert!(core::mem::offset_of!(Itimerspec, it_value) == 16);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Sigevent {
+        sigev_value: u64,
+        sigev_signo: i32,
+        sigev_notify: i32,
+        sigev_notify_tid: i32,
+        _pad: [i32; 11],
+    }
+    const _: () = assert!(core::mem::size_of::<Sigevent>() == 64);
+    const _: () = assert!(core::mem::offset_of!(Sigevent, sigev_signo) == 8);
+    const _: () = assert!(core::mem::offset_of!(Sigevent, sigev_notify) == 12);
+    const _: () = assert!(core::mem::offset_of!(Sigevent, sigev_notify_tid) == 16);
+
+    #[repr(C)]
+    struct KernelSigAction {
+        sa_handler: usize,
+        sa_flags: usize,
+        sa_mask: u64,
+    }
+    const _: () = assert!(core::mem::size_of::<KernelSigAction>() == 24);
+
+    const AT_FDCWD: usize = (-100isize) as usize;
+    let call6 = |nr: usize, args: [usize; 6]| syscall(nr, args);
+
+    // 1. eventfd2：信号量模式、非阻塞 EAGAIN、短读写 EINVAL、u64::MAX EINVAL。
+    let efd = call(19, 2, 1 | 0x800 | 0x80000, 0); // EFD_SEMAPHORE | NONBLOCK | CLOEXEC
+    assert!(efd >= 0);
+    let mut short_buf = [0u8; 4];
+    assert_eq!(read(efd as usize, &mut short_buf), -22); // EINVAL
+    assert_eq!(write(efd as usize, &short_buf), -22);
+    assert_eq!(call(63, efd as usize, 0, 4), -22); // NULL + len < 8 -> EINVAL (not EFAULT)
+    assert_eq!(call(64, efd as usize, 0, 4), -22);
+    assert_eq!(write(efd as usize, &u64::MAX.to_le_bytes()), -22);
+    let mut ebuf = [0u8; 8];
+    assert_eq!(read(efd as usize, &mut ebuf), 8);
+    assert_eq!(u64::from_le_bytes(ebuf), 1);
+    assert_eq!(read(efd as usize, &mut ebuf), 8);
+    assert_eq!(u64::from_le_bytes(ebuf), 1);
+    assert_eq!(read(efd as usize, &mut ebuf), -11); // EAGAIN
+    assert_eq!(write(efd as usize, &3u64.to_le_bytes()), 8);
+
+    // 2. timerfd_create / timerfd_settime / timerfd_gettime + 硬件定时器阻塞唤醒。
+    let tfd = call(85, 1, 0x80000, 0); // CLOCK_MONOTONIC | TFD_CLOEXEC
+    assert!(tfd >= 0);
+    assert_eq!(call(25, tfd as usize, 3, 0) & 3, 2); // F_GETFL & O_ACCMODE == O_RDWR
+    assert_eq!(call(64, tfd as usize, 0, 8), -22); // write(tfd, NULL, 8) -> EINVAL
+    assert_eq!(call(63, tfd as usize, 0, 4), -22); // read(tfd, NULL, 4) -> EINVAL
+    let new_spec = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        },
+    };
+    let mut old_spec = Itimerspec::default();
+    assert_eq!(
+        call6(
+            86,
+            [
+                tfd as usize,
+                0,
+                (&new_spec as *const Itimerspec) as usize,
+                (&mut old_spec as *mut Itimerspec) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(old_spec.it_value.tv_sec, 0);
+    assert_eq!(old_spec.it_value.tv_nsec, 0);
+    let mut cur_spec = Itimerspec::default();
+    assert_eq!(
+        call(
+            87,
+            tfd as usize,
+            (&mut cur_spec as *mut Itimerspec) as usize,
+            0
+        ),
+        0
+    );
+    assert!(cur_spec.it_value.tv_nsec <= 20_000_000);
+    let mut exp_buf = [0u8; 8];
+    assert_eq!(read(tfd as usize, &mut exp_buf), 8);
+    assert!(u64::from_le_bytes(exp_buf) >= 1);
+
+    // 3. epoll_create1 / epoll_ctl / epoll_pwait / epoll_pwait2：
+    //    普通文件 EPERM、O_PATH EBADF、EPOLLET 读空再填再触发、EPOLLONESHOT、嵌套 ELOOP/深度上限。
+    let ep = call(20, 0x80000, 0, 0); // EPOLL_CLOEXEC
+    assert!(ep >= 0);
+    assert_eq!(call(25, ep as usize, 3, 0) & 3, 2); // F_GETFL & O_ACCMODE == O_RDWR
+    assert_eq!(call(63, ep as usize, 0, 8), -22); // read(epfd, NULL, 8) -> EINVAL
+    assert_eq!(call(64, ep as usize, 0, 8), -22); // write(epfd, NULL, 8) -> EINVAL
+    assert_eq!(call6(22, [ep as usize, 0, 2, 0, 0, 0]), 0); // 0 事件超时不要求 events 预映射
+    assert_eq!(call6(22, [ep as usize, 0, i32::MAX as usize, 0, 0, 0]), -22); // maxevents 超限 -> EINVAL
+    let mut ev = EpollEvent {
+        events: 1 | (1 << 31), // EPOLLIN | EPOLLET
+        _pad: 0,
+        data: 0x1122_3344_5566_7788,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                1,
+                ep as usize,
+                (&ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        -22
+    ); // self -> EINVAL
+    let reg_fd = call6(
+        56,
+        [
+            AT_FDCWD,
+            b"/tmp/ep_reg\0".as_ptr() as usize,
+            0o102,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(reg_fd >= 0);
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                1,
+                reg_fd as usize,
+                (&ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        -1
+    ); // regular file -> EPERM
+    let path_fd = call6(
+        56,
+        [
+            AT_FDCWD,
+            b"/tmp/ep_reg\0".as_ptr() as usize,
+            0x200000,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(path_fd >= 0);
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                1,
+                path_fd as usize,
+                (&ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        -9
+    ); // O_PATH -> EBADF
+    assert_eq!(call(57, path_fd as usize, 0, 0), 0);
+    assert_eq!(call(57, reg_fd as usize, 0, 0), 0);
+    assert_eq!(call(35, AT_FDCWD, b"/tmp/ep_reg\0".as_ptr() as usize, 0), 0);
+
+    // EPOLLET 边沿触发 + 读空再写再触发。
+    let mut et_p = [0i32; 2];
+    assert_eq!(call(59, et_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(write(et_p[1] as usize, b"a"), 1);
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                1,
+                et_p[0] as usize,
+                (&ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let mut out_ev = [EpollEvent::default(); 2];
+    assert_eq!(
+        call6(22, [ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]),
+        1
+    );
+    assert_eq!(out_ev[0].data, 0x1122_3344_5566_7788);
+    assert_eq!(
+        call6(22, [ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]),
+        0
+    ); // ET 不重复触发
+    let mut one = [0u8; 1];
+    assert_eq!(read(et_p[0] as usize, &mut one), 1);
+    assert_eq!(write(et_p[1] as usize, b"b"), 1);
+    assert_eq!(
+        call6(22, [ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]),
+        1
+    ); // 读空再写后必须重新触发
+
+    // EPOLLONESHOT + EPOLL_CTL_MOD 重武装。
+    ev.events = 1 | (1 << 30); // EPOLLIN | EPOLLONESHOT
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                3,
+                et_p[0] as usize,
+                (&ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(22, [ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        call6(22, [ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]),
+        0
+    ); // ONESHOT 已禁用
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                3,
+                et_p[0] as usize,
+                (&ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    // EPOLLONESHOT 写目标不可写时返回 EFAULT 且不得提前消费状态；大 maxevents 配小数组成功返回实际事件数。
+    assert_eq!(call6(22, [ep as usize, 0, 2, 0, 0, 0]), -14); // EFAULT, 未消耗 ONESHOT
+    let ts_zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        call6(
+            441,
+            [
+                ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                1024,
+                (&ts_zero as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        1
+    ); // epoll_pwait2 重武装后就绪
+    assert_eq!(call6(21, [ep as usize, 2, et_p[0] as usize, 0, 0, 0]), 0); // DEL
+    assert_eq!(call(57, et_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, et_p[1] as usize, 0, 0), 0);
+
+    // 嵌套 epoll：环检测 ELOOP + 外层 epoll 等待内层 timerfd 硬件唤醒。
+    let ep_sub = call(20, 0x80000, 0, 0);
+    assert!(ep_sub >= 0);
+    let sub_ev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0xabcd,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep as usize,
+                1,
+                ep_sub as usize,
+                (&sub_ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep_sub as usize,
+                1,
+                ep as usize,
+                (&sub_ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        -40
+    ); // ELOOP
+    assert_eq!(
+        call6(
+            21,
+            [
+                ep_sub as usize,
+                1,
+                tfd as usize,
+                (&sub_ev as *const EpollEvent) as usize,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            86,
+            [
+                tfd as usize,
+                0,
+                (&new_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [
+                ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                2,
+                -1isize as usize,
+                0,
+                0
+            ]
+        ),
+        1
+    );
+    assert_eq!(out_ev[0].data, 0xabcd);
+    assert_eq!(read(tfd as usize, &mut exp_buf), 8);
+    assert_eq!(call(57, ep_sub as usize, 0, 0), 0);
+    assert_eq!(call(57, ep as usize, 0, 0), 0);
+    assert_eq!(call(57, tfd as usize, 0, 0), 0);
+    assert_eq!(call(57, efd as usize, 0, 0), 0);
+
+    // 4. POSIX 定时器（timer_create / settime / gettime / getoverrun / delete + Sigevent 64B）。
+    let child = fork();
+    if child == 0 {
+        let ignore = KernelSigAction {
+            sa_handler: 1,
+            sa_flags: 0,
+            sa_mask: 0,
+        };
+        assert_eq!(
+            call6(
+                134,
+                [10, (&ignore as *const KernelSigAction) as usize, 0, 8, 0, 0]
+            ),
+            0
+        ); // SIGUSR1 = SIG_IGN
+        let mut ptid = -1i32;
+        let sev = Sigevent {
+            sigev_value: 0xfeed_face,
+            sigev_signo: 10, // SIGUSR1
+            sigev_notify: 0, // SIGEV_SIGNAL
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1, // CLOCK_MONOTONIC
+                (&sev as *const Sigevent) as usize,
+                (&mut ptid as *mut i32) as usize,
+            ),
+            0
+        );
+        assert!(ptid >= 0);
+        let pspec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    ptid as usize,
+                    0,
+                    (&pspec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        let mut rem = Itimerspec::default();
+        assert_eq!(
+            call(
+                108,
+                ptid as usize,
+                (&mut rem as *mut Itimerspec) as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(rem.it_interval.tv_nsec, 10_000_000);
+        assert!(call(109, ptid as usize, 0, 0) >= 0);
+        assert_eq!(call(111, ptid as usize, 0, 0), 0);
+        assert_eq!(call(111, ptid as usize, 0, 0), -22); // deleted -> EINVAL
+
+        // CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID 定时器创建与查询。
+        let mut cpu_tid = -1i32;
+        let sev_none = Sigevent {
+            sigev_value: 0,
+            sigev_signo: 0,
+            sigev_notify: 1, // SIGEV_NONE
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                2, // CLOCK_PROCESS_CPUTIME_ID
+                (&sev_none as *const Sigevent) as usize,
+                (&mut cpu_tid as *mut i32) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            call6(
+                110,
+                [
+                    cpu_tid as usize,
+                    0,
+                    (&pspec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                108,
+                cpu_tid as usize,
+                (&mut rem as *mut Itimerspec) as usize,
+                0
+            ),
+            0
+        );
+        assert_eq!(call(111, cpu_tid as usize, 0, 0), 0);
+
+        // SIGEV_NONE 周期定时器跨多周期后 timer_getoverrun 恒返回 0。
+        let mut none_tid = -1i32;
+        assert_eq!(
+            call(
+                107,
+                1, // CLOCK_MONOTONIC
+                (&sev_none as *const Sigevent) as usize,
+                (&mut none_tid as *mut i32) as usize,
+            ),
+            0
+        );
+        let none_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 1,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    none_tid as usize,
+                    1, // TIMER_ABSTIME: 已跨越多周期
+                    (&none_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(call(109, none_tid as usize, 0, 0), 0);
+        assert_eq!(call(111, none_tid as usize, 0, 0), 0);
+
+        // timer_delete 撤回队列中尚未投递的 SI_TIMER 信号。
+        let mask_usr1: u64 = 1 << (10 - 1);
+        assert_eq!(
+            call6(135, [0, (&mask_usr1 as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        ); // SIG_BLOCK SIGUSR1
+        let default_act = KernelSigAction {
+            sa_handler: 0,
+            sa_flags: 0,
+            sa_mask: 0,
+        };
+        assert_eq!(
+            call6(
+                134,
+                [
+                    10,
+                    (&default_act as *const KernelSigAction) as usize,
+                    0,
+                    8,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        let mut del_tid = -1i32;
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev as *const Sigevent) as usize,
+                (&mut del_tid as *mut i32) as usize,
+            ),
+            0
+        );
+        let imm_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 1,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    del_tid as usize,
+                    1, // TIMER_ABSTIME: 已到期，立即入队 SI_TIMER
+                    (&imm_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let mut pend = 0u64;
+        assert_eq!(call(136, (&mut pend as *mut u64) as usize, 8, 0), 0);
+        assert_ne!(pend & mask_usr1, 0);
+        assert_eq!(call(111, del_tid as usize, 0, 0), 0); // timer_delete 应撤回残留信号
+        pend = 0;
+        assert_eq!(call(136, (&mut pend as *mut u64) as usize, 8, 0), 0);
+        assert_eq!(pend & mask_usr1, 0);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+
+    // EPOLLET 监听已到期但未 read 的单次 timerfd，再次 epoll_pwait(10ms) 应正常超时返回 0 不空转。
+    let et_ep = call(20, 0x80000, 0, 0);
+    let et_tf = call(85, 1, 0x80000, 0);
+    assert!(et_ep >= 0 && et_tf >= 0);
+    let et_ev = EpollEvent {
+        events: 1 | (1 << 31), // EPOLLIN | EPOLLET
+        _pad: 0,
+        data: 0x77,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                et_ep as usize,
+                1,
+                et_tf as usize,
+                (&et_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let fast_spec = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 5_000_000,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                et_tf as usize,
+                0,
+                (&fast_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [
+                et_ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                2,
+                -1isize as usize,
+                0,
+                0
+            ]
+        ),
+        1
+    );
+    assert_eq!(out_ev[0].data, 0x77);
+    // 未 read(et_tf) 再次 epoll_pwait(10ms)，应返回 0。
+    assert_eq!(
+        call6(
+            22,
+            [et_ep as usize, out_ev.as_mut_ptr() as usize, 2, 10, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(57, et_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, et_tf as usize, 0, 0), 0);
+
+    // 5. eventfd 精确 8B 写、writev/readv 逐段语义、页尾 8B read(fd, buf, 16) 与满计数阻塞写。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoVec {
+        base: usize,
+        len: usize,
+    }
+    const _: () = assert!(core::mem::size_of::<IoVec>() == 16);
+    const _: () = assert!(core::mem::offset_of!(IoVec, len) == 8);
+
+    let efd_io = call(19, 0, 1 | 0x800 | 0x80000, 0); // EFD_SEMAPHORE | NONBLOCK | CLOEXEC
+    assert!(efd_io >= 0);
+    let big_w = [1u8; 16];
+    assert_eq!(write(efd_io as usize, &big_w), -22); // 16B 标量写 -> EINVAL
+    let b4 = [0u8; 4];
+    let iov_w4 = [
+        IoVec {
+            base: b4.as_ptr() as usize,
+            len: 4,
+        },
+        IoVec {
+            base: b4.as_ptr() as usize,
+            len: 4,
+        },
+    ];
+    assert_eq!(call(66, efd_io as usize, iov_w4.as_ptr() as usize, 2), -22); // writev([4B, 4B]) -> EINVAL
+    let w1 = 2u64.to_le_bytes();
+    let w2 = 3u64.to_le_bytes();
+    let iov_w8 = [
+        IoVec {
+            base: w1.as_ptr() as usize,
+            len: 8,
+        },
+        IoVec {
+            base: w2.as_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(66, efd_io as usize, iov_w8.as_ptr() as usize, 2), 16); // writev([8B, 8B]) -> 16
+    let mut r4a = [0u8; 4];
+    let mut r4b = [0u8; 4];
+    let iov_r4 = [
+        IoVec {
+            base: r4a.as_mut_ptr() as usize,
+            len: 4,
+        },
+        IoVec {
+            base: r4b.as_mut_ptr() as usize,
+            len: 4,
+        },
+    ];
+    // Linux 5.10+ eventfd 实现了 read_iter：readv([4B, 4B]) 成功返回 8，EFD_SEMAPHORE readv([8B, 8B]) 仅读一次返回 8。
+    assert_eq!(call(65, efd_io as usize, iov_r4.as_ptr() as usize, 2), 8);
+    let mut joined = [0u8; 8];
+    joined[..4].copy_from_slice(&r4a);
+    joined[4..].copy_from_slice(&r4b);
+    assert_eq!(u64::from_le_bytes(joined), 1);
+    let mut r8a = [0u8; 8];
+    let mut r8b = [0xaa; 8];
+    let iov_r8 = [
+        IoVec {
+            base: r8a.as_mut_ptr() as usize,
+            len: 8,
+        },
+        IoVec {
+            base: r8b.as_mut_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(65, efd_io as usize, iov_r8.as_ptr() as usize, 2), 8);
+    assert_eq!(u64::from_le_bytes(r8a), 1);
+    assert_eq!(r8b, [0xaa; 8]);
+    // 剩余计数为 3：readv([16B, 8B]) 应仅返回 8 且只扣减 1 次信号量计数（剩 2）。
+    let mut r16 = [0u8; 16];
+    let mut r8c = [0xbb; 8];
+    let iov_r16_8 = [
+        IoVec {
+            base: r16.as_mut_ptr() as usize,
+            len: 16,
+        },
+        IoVec {
+            base: r8c.as_mut_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(65, efd_io as usize, iov_r16_8.as_ptr() as usize, 2), 8);
+    assert_eq!(u64::from_le_bytes(r16[..8].try_into().unwrap()), 1);
+    assert_eq!(r8c, [0xbb; 8]);
+    // 跳过 0 长度段的 writev + lseek 返回 0 + pread/pwrite 返回 ESPIPE + 非阻塞空 read(NULL, 8) 返回 EAGAIN。
+    let iov_w0_8 = [
+        IoVec { base: 0, len: 0 },
+        IoVec {
+            base: w1.as_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(66, efd_io as usize, iov_w0_8.as_ptr() as usize, 2), 8);
+    assert_eq!(call(62, efd_io as usize, 0, 0), 0); // lseek -> 0 (noop_llseek)
+    assert_eq!(call(62, efd_io as usize, 0, 99), -22); // 非法 whence -> EINVAL
+    assert_eq!(call6(67, [efd_io as usize, 0, 8, 0, 0, 0]), -29); // pread64 -> ESPIPE
+    assert_eq!(call6(68, [efd_io as usize, 0, 8, 0, 0, 0]), -29); // pwrite64 -> ESPIPE
+    let empty_efd = call(19, 0, 0x800 | 0x80000, 0);
+    assert!(empty_efd >= 0);
+    assert_eq!(call(63, empty_efd as usize, 0, 8), -11); // 非阻塞空 eventfd read(NULL, 8) -> EAGAIN
+    assert_eq!(call(63, empty_efd as usize, 0, 0), -22); // 标量 read(efd, NULL, 0) -> EINVAL
+    assert_eq!(call(65, empty_efd as usize, 0, 0), 0); // 向量 readv(efd, NULL, 0) -> 0
+    // 计数为 1 的非阻塞 eventfd 读无效地址或分段中途失败均返回 EFAULT 且已消费计数，重读返回 EAGAIN。
+    assert_eq!(write(empty_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(call(63, empty_efd as usize, 0, 8), -14); // EFAULT
+    let mut efd_chk = [0u8; 8];
+    assert_eq!(read(empty_efd as usize, &mut efd_chk), -11); // EAGAIN
+    assert_eq!(write(empty_efd as usize, &1u64.to_le_bytes()), 8);
+    let mut efd_p4 = [0u8; 4];
+    let iov_part_bad = [
+        IoVec {
+            base: efd_p4.as_mut_ptr() as usize,
+            len: 4,
+        },
+        IoVec { base: 0, len: 4 },
+    ];
+    assert_eq!(
+        call(65, empty_efd as usize, iov_part_bad.as_ptr() as usize, 2),
+        -14
+    ); // eventfd 要求完整 8B -> EFAULT
+    assert_eq!(read(empty_efd as usize, &mut efd_chk), -11); // 计数已消费 -> EAGAIN
+    assert_eq!(call(57, empty_efd as usize, 0, 0), 0);
+
+    // 页尾 8 字节 + 下一页 PROT_NONE，read(efd/tfd, page_end - 8, 16) 应成功返回 8。
+    let guard_map = call6(222, [0, 8192, 3, 0x22, usize::MAX, 0]) as usize;
+    assert_ne!(guard_map as isize, -1);
+    assert_eq!(call(226, guard_map + 4096, 4096, 0), 0); // PROT_NONE
+    let tail_ptr = guard_map + 4096 - 8;
+    assert_eq!(call(63, efd_io as usize, tail_ptr, 16), 8);
+    assert_eq!(
+        unsafe { core::ptr::read_unaligned(tail_ptr as *const u64) },
+        1
+    );
+    let tf_tail = call(85, 1, 0x800 | 0x80000, 0); // NONBLOCK | CLOEXEC
+    assert!(tf_tail >= 0);
+    let abs_past = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 1,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1, // TFD_TIMER_ABSTIME
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    // Linux 6.18 timerfd_read_iter 按总长校验：readv([4B, 4B]) 成功返回 8 并分散写出。
+    r4a = [0; 4];
+    r4b = [0; 4];
+    assert_eq!(call(65, tf_tail as usize, iov_r4.as_ptr() as usize, 2), 8);
+    joined[..4].copy_from_slice(&r4a);
+    joined[4..].copy_from_slice(&r4b);
+    assert!(u64::from_le_bytes(joined) >= 1);
+    assert_eq!(call(62, tf_tail as usize, 0, 0), 0); // lseek(tfd) -> 0
+    assert_eq!(call(62, tf_tail as usize, 0, 99), -22); // 非法 whence -> EINVAL
+    assert_eq!(call6(68, [tf_tail as usize, 0, 8, 0, 0, 0]), -29); // pwrite64(tfd) -> ESPIPE
+    // 重置到期后测试页尾 8B read(tfd, tail_ptr, 16) 返回 8。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(63, tf_tail as usize, tail_ptr, 16), 8);
+    assert!(unsafe { core::ptr::read_unaligned(tail_ptr as *const u64) } >= 1);
+    assert_eq!(call(63, tf_tail as usize, 0, 8), -11); // 未到期非阻塞 timerfd read(NULL, 8) -> EAGAIN
+    // 已到期非阻塞单次 timerfd 读无效地址返回 EFAULT 且已消费计数，重读返回 EAGAIN。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(call(63, tf_tail as usize, 0, 8), -14); // EFAULT
+    let mut tf_chk = [0u8; 8];
+    assert_eq!(read(tf_tail as usize, &mut tf_chk), -11); // EAGAIN
+    // timerfd 分段中途失败（[4B 可写, 4B 无效]）返回已复制的 4 字节且消费计数。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut tf_p4 = [0u8; 4];
+    let iov_tf_part_bad = [
+        IoVec {
+            base: tf_p4.as_mut_ptr() as usize,
+            len: 4,
+        },
+        IoVec { base: 0, len: 4 },
+    ];
+    assert_eq!(
+        call(65, tf_tail as usize, iov_tf_part_bad.as_ptr() as usize, 2),
+        4
+    );
+    assert!(u32::from_le_bytes(tf_p4) >= 1);
+    assert_eq!(read(tf_tail as usize, &mut tf_chk), -11); // 计数已消费 -> EAGAIN
+    // timerfd 单段跨页中途失败（page_end - 4 读 8B，下一页 PROT_NONE）返回 4 且消费计数。
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_tail as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let half_ptr = guard_map + 4096 - 4;
+    assert_eq!(call(63, tf_tail as usize, half_ptr, 8), 4);
+    assert!(unsafe { core::ptr::read_unaligned(half_ptr as *const u32) } >= 1);
+    assert_eq!(read(tf_tail as usize, &mut tf_chk), -11); // 计数已消费 -> EAGAIN
+    // 阻塞式单次 timerfd 调 readv([8B, 8B]) 应只取一次到期计数返回 8，不得阻塞等待第二次到期。
+    let tf_blk = call(85, 1, 0x80000, 0); // blocking
+    assert!(tf_blk >= 0);
+    let blk_spec = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 3_000_000,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_blk as usize,
+                0,
+                (&blk_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut tr8a = [0u8; 8];
+    let mut tr8b = [0xcc; 8];
+    let iov_tr8 = [
+        IoVec {
+            base: tr8a.as_mut_ptr() as usize,
+            len: 8,
+        },
+        IoVec {
+            base: tr8b.as_mut_ptr() as usize,
+            len: 8,
+        },
+    ];
+    assert_eq!(call(65, tf_blk as usize, iov_tr8.as_ptr() as usize, 2), 8);
+    assert!(u64::from_le_bytes(tr8a) >= 1);
+    assert_eq!(tr8b, [0xcc; 8]);
+    assert_eq!(call(57, tf_blk as usize, 0, 0), 0);
+    assert_eq!(call(215, guard_map, 8192, 0), 0);
+    assert_eq!(call(57, tf_tail as usize, 0, 0), 0);
+    assert_eq!(call(57, efd_io as usize, 0, 0), 0);
+
+    // eventfd 满计数阻塞写（含阻塞 writev([8B_成功, 8B_满]) 在第二段阻塞等待空间）。
+    let blk_efd = call(19, 0, 0x80000, 0); // blocking
+    assert!(blk_efd >= 0);
+    let near_max = (u64::MAX - 2).to_le_bytes();
+    assert_eq!(write(blk_efd as usize, &near_max), 8);
+    let efd_child = fork();
+    if efd_child == 0 {
+        let one_a = 1u64.to_le_bytes();
+        let one_b = 1u64.to_le_bytes();
+        let iov_blk = [
+            IoVec {
+                base: one_a.as_ptr() as usize,
+                len: 8,
+            },
+            IoVec {
+                base: one_b.as_ptr() as usize,
+                len: 8,
+            },
+        ];
+        // 第一段写 1 凑满 u64::MAX - 1，第二段必须阻塞等待父进程读走后再完成，返回 16。
+        assert_eq!(call(66, blk_efd as usize, iov_blk.as_ptr() as usize, 2), 16);
+        exit(0);
+    }
+    let sleep_5ms = Timespec {
+        tv_sec: 0,
+        tv_nsec: 5_000_000,
+    };
+    assert_eq!(call(101, (&sleep_5ms as *const Timespec) as usize, 0, 0), 0);
+    let mut drain_buf = [0u8; 8];
+    assert_eq!(read(blk_efd as usize, &mut drain_buf), 8);
+    assert_eq!(u64::from_le_bytes(drain_buf), u64::MAX - 1);
+    assert_eq!(wait(efd_child), 0);
+    assert_eq!(read(blk_efd as usize, &mut drain_buf), 8);
+    assert_eq!(u64::from_le_bytes(drain_buf), 1);
+    assert_eq!(call(57, blk_efd as usize, 0, 0), 0);
+
+    // EPOLLET 返回完整就绪掩码（OUT -> 写 1 -> IN|OUT）及向已可读 eventfd 写入 0 再次通知 EPOLLET。
+    let et_efd = call(19, 0, 0x800 | 0x80000, 0);
+    let et_efd_ep = call(20, 0x80000, 0, 0);
+    assert!(et_efd >= 0 && et_efd_ep >= 0);
+    let et_io_ev = EpollEvent {
+        events: 1 | 4 | (1 << 31), // EPOLLIN | EPOLLOUT | EPOLLET
+        _pad: 0,
+        data: 0x201,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                et_efd_ep as usize,
+                1,
+                et_efd as usize,
+                (&et_io_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(out_ev[0].events, 4); // EPOLLOUT
+    assert_eq!(write(et_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(out_ev[0].events, 1 | 4); // 必须返回完整当前就绪掩码 EPOLLIN | EPOLLOUT
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    );
+    // 向已可读 eventfd 写入 0，EPOLLET 必须再次报告 EPOLLIN。
+    assert_eq!(write(et_efd as usize, &0u64.to_le_bytes()), 8);
+    assert_eq!(
+        call6(
+            22,
+            [et_efd_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_ne!(out_ev[0].events & 1, 0);
+    assert_eq!(call(57, et_efd_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, et_efd as usize, 0, 0), 0);
+
+    // 阻塞读应持有原 eventfd Rc<OpenFile>：同进程另一线程 dup3 替换该 fd 号后，原对象就绪仍唤醒读者。
+    let dup_child = fork();
+    if dup_child == 0 {
+        let e_orig = call(19, 0, 0x80000, 0);
+        let e_new = call(19, 0, 0x80000, 0);
+        assert!(e_orig >= 0 && e_new >= 0);
+        let e_dup = call(23, e_orig as usize, 0, 0); // dup
+        assert!(e_dup >= 0);
+        EFD_READ_FD.store(e_orig as u32, Ordering::SeqCst);
+        EFD_READ_VAL.store(0, Ordering::SeqCst);
+        THREAD_MODE.store(4, Ordering::SeqCst);
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        let rstack = call6(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
+        assert_ne!(rstack as isize, -1);
+        assert!(unsafe { clone_worker(0x10f00, rstack + 32768, 0, 0, 0) } > 0);
+        assert_eq!(call(101, (&sleep_5ms as *const Timespec) as usize, 0, 0), 0);
+        // 用 e_new 替换 e_orig 的 fd 编号，并先触发 e_new（不应唤醒读原对象的线程）。
+        assert_eq!(call(24, e_new as usize, e_orig as usize, 0), e_orig);
+        assert_eq!(write(e_new as usize, &99u64.to_le_bytes()), 8);
+        assert_eq!(call(101, (&sleep_5ms as *const Timespec) as usize, 0, 0), 0);
+        assert_eq!(THREAD_STATE.load(Ordering::SeqCst), 0);
+        // 触发原对象 e_dup：读者应从原对象返回 42。
+        assert_eq!(write(e_dup as usize, &42u64.to_le_bytes()), 8);
+        while THREAD_STATE.load(Ordering::SeqCst) == 0 {
+            call(98, THREAD_STATE.as_ptr() as usize, 128, 0);
+        }
+        assert_eq!(EFD_READ_VAL.load(Ordering::SeqCst), 42);
+        assert_eq!(call(57, e_dup as usize, 0, 0), 0);
+        assert_eq!(call(57, e_new as usize, 0, 0), 0);
+        assert_eq!(call(57, e_orig as usize, 0, 0), 0);
+        assert_eq!(call(215, rstack, 32768, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(dup_child), 0);
+
+    // 6. timerfd 停用保留 it_interval + 未读周期 timerfd 不重复触发 EPOLLET。
+    let tf_iv = call(85, 1, 0x800 | 0x80000, 0);
+    assert!(tf_iv >= 0);
+    let disarm_keep = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 12_345_000,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_iv as usize,
+                0,
+                (&disarm_keep as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut got_iv = Itimerspec::default();
+    assert_eq!(
+        call(
+            87,
+            tf_iv as usize,
+            (&mut got_iv as *mut Itimerspec) as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(got_iv.it_value.tv_nsec, 0);
+    assert_eq!(got_iv.it_interval.tv_nsec, 12_345_000);
+
+    let per_ep = call(20, 0x80000, 0, 0);
+    assert!(per_ep >= 0);
+    let per_ev = EpollEvent {
+        events: 1 | (1 << 31), // EPOLLIN | EPOLLET
+        _pad: 0,
+        data: 0x33,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                per_ep as usize,
+                1,
+                tf_iv as usize,
+                (&per_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let per_spec = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 3_000_000,
+        },
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 3_000_000,
+        },
+    };
+    assert_eq!(
+        call6(
+            86,
+            [
+                tf_iv as usize,
+                0,
+                (&per_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [
+                per_ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                2,
+                -1isize as usize,
+                0,
+                0,
+            ]
+        ),
+        1
+    );
+    let sleep_10ms = Timespec {
+        tv_sec: 0,
+        tv_nsec: 10_000_000,
+    };
+    assert_eq!(
+        call(101, (&sleep_10ms as *const Timespec) as usize, 0, 0),
+        0
+    );
+    // 跨越多周期但未 read，EPOLLET 阻塞超时等待不应重复触发或空转。
+    assert_eq!(
+        call6(
+            22,
+            [per_ep as usize, out_ev.as_mut_ptr() as usize, 2, 10, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(57, per_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, tf_iv as usize, 0, 0), 0);
+
+    // 7. epoll 5 层可用 / 6 层拒绝，外层 EPOLLET 监听内层 EPOLLOUT/EPOLLONESHOT/LT 单次 timerfd，以及 EPOLLET 写失败重试。
+    let mut chain = [0isize; 6];
+    for slot in &mut chain {
+        *slot = call(20, 0x80000, 0, 0);
+        assert!(*slot >= 0);
+    }
+    let link_ev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x55,
+    };
+    for i in 0..4 {
+        assert_eq!(
+            call6(
+                21,
+                [
+                    chain[i] as usize,
+                    1,
+                    chain[i + 1] as usize,
+                    (&link_ev as *const EpollEvent) as usize,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+    }
+    // 5 层链已满，再挂第 6 层应返回 EINVAL (-22)。
+    assert_eq!(
+        call6(
+            21,
+            [
+                chain[4] as usize,
+                1,
+                chain[5] as usize,
+                (&link_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        -22
+    );
+    let mut deep_p = [0i32; 2];
+    assert_eq!(call(59, deep_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(
+        call6(
+            21,
+            [
+                chain[4] as usize,
+                1,
+                deep_p[0] as usize,
+                (&link_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(write(deep_p[1] as usize, b"x"), 1);
+    assert_eq!(
+        call6(
+            22,
+            [chain[0] as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(call(57, deep_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, deep_p[1] as usize, 0, 0), 0);
+    for fd in chain {
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+    }
+
+    // 外层 EPOLLET 监听内层 EPOLLOUT（写端代数变化）与 EPOLLONESHOT（MOD 重武装）及 LT 单次 timerfd。
+    let outer_ep = call(20, 0x80000, 0, 0);
+    let inner_ep = call(20, 0x80000, 0, 0);
+    let mut nest_p = [0i32; 2];
+    assert!(outer_ep >= 0 && inner_ep >= 0);
+    assert_eq!(call(59, nest_p.as_mut_ptr() as usize, 0, 0), 0);
+    let outer_ev = EpollEvent {
+        events: 1 | (1 << 31), // EPOLLIN | EPOLLET
+        _pad: 0,
+        data: 0x99,
+    };
+    let inner_out_ev = EpollEvent {
+        events: 4, // EPOLLOUT
+        _pad: 0,
+        data: 0x101,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                outer_ep as usize,
+                1,
+                inner_ep as usize,
+                (&outer_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                nest_p[1] as usize,
+                (&inner_out_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    // EPOLLET 写出目标 NULL -> EFAULT，不消费边沿，重试有效缓冲仍返回 1。
+    assert_eq!(call6(22, [outer_ep as usize, 0, 2, 0, 0, 0]), -14);
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        0
+    );
+    // 写 1B 再读 1B 推进 write_gen，外层 EPOLLET 应重新触发。
+    assert_eq!(write(nest_p[1] as usize, b"z"), 1);
+    assert_eq!(read(nest_p[0] as usize, &mut one), 1);
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    // 内层切换为 EPOLLOUT | EPOLLONESHOT，消费后经 EPOLL_CTL_MOD 重武装应再次触发外层 EPOLLET。
+    let inner_os_ev = EpollEvent {
+        events: 4 | (1 << 30),
+        _pad: 0,
+        data: 0x102,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                3,
+                nest_p[1] as usize,
+                (&inner_os_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [inner_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                3,
+                nest_p[1] as usize,
+                (&inner_os_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(21, [inner_ep as usize, 2, nest_p[1] as usize, 0, 0, 0]),
+        0
+    );
+    // 外层 EPOLLET 监听内层 LT 单次已到期未读 timerfd：消费一次后等待 10ms 应正常超时返回 0 不忙等。
+    let nest_tf = call(85, 1, 0x80000, 0);
+    assert!(nest_tf >= 0);
+    let inner_lt_ev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x103,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                nest_tf as usize,
+                (&inner_lt_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            86,
+            [
+                nest_tf as usize,
+                1,
+                (&abs_past as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0,]
+        ),
+        1
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 10, 0, 0,]
+        ),
+        0
+    );
+    // 往已有就绪 nest_tf 的 inner_ep 添加一个未就绪的 nest_tf2：不应立刻触发外层 EPOLLET 假唤醒，
+    // 但当 nest_tf2 5ms 后到期时，即使 nest_tf 在前导致 has_ready 短路，外层 EPOLLET 也必须收到唤醒。
+    let nest_tf2 = call(85, 1, 0x80000, 0);
+    assert!(nest_tf2 >= 0);
+    let inner_lt_ev2 = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x104,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                nest_tf2 as usize,
+                (&inner_lt_ev2 as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 新增未就绪 fd 不得触发外层假唤醒
+    assert_eq!(
+        call6(
+            86,
+            [
+                nest_tf2 as usize,
+                0,
+                (&fast_spec as *const Itimerspec) as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [
+                outer_ep as usize,
+                out_ev.as_mut_ptr() as usize,
+                2,
+                -1isize as usize,
+                0,
+                0,
+            ]
+        ),
+        1
+    ); // nest_tf2 到期必须唤醒外层 EPOLLET，不漏通知也不假死锁
+    // 新增曾有过 I/O 但当前未就绪的 efd 以及删除它，均不得触发外层 EPOLLET 假唤醒。
+    assert_eq!(call(62, outer_ep as usize, 0, 0), 0); // lseek(epfd) -> 0
+    assert_eq!(call(62, outer_ep as usize, 0, 99), -22); // 非法 whence -> EINVAL
+    assert_eq!(call6(67, [outer_ep as usize, 0, 8, 0, 0, 0]), -29); // pread64(epfd) -> ESPIPE
+    assert_eq!(call6(68, [outer_ep as usize, 0, 8, 0, 0, 0]), -29); // pwrite64(epfd) -> ESPIPE
+    let used_efd = call(19, 1, 0x800 | 0x80000, 0);
+    assert!(used_efd >= 0);
+    let mut tmp8 = [0u8; 8];
+    assert_eq!(write(used_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(read(used_efd as usize, &mut tmp8), 8); // count 归零但 read_gen/write_gen 非零
+    let used_ev = EpollEvent {
+        events: 1,
+        _pad: 0,
+        data: 0x105,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                used_efd as usize,
+                (&used_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 添加曾有过 I/O 但当前未就绪的 fd 不得假唤醒
+    assert_eq!(
+        call6(21, [inner_ep as usize, 2, used_efd as usize, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 删除无关 fd 不得假唤醒
+    // 直接 close(fd)（不调 EPOLL_CTL_DEL）回收曾有 I/O 的条目也不得触发外层 EPOLLET 假唤醒。
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                used_efd as usize,
+                (&used_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(write(used_efd as usize, &1u64.to_le_bytes()), 8);
+    assert_eq!(read(used_efd as usize, &mut tmp8), 8);
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    ); // 消费 used_efd 产生的边沿
+    assert_eq!(call(57, used_efd as usize, 0, 0), 0); // 直接 close 触发弱引用回收
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    ); // 不得假唤醒
+    // 内层以 events = 0 监听管道读端，关闭写端触发隐式 EPOLLHUP 时外层 EPOLLET 必须唤醒。
+    let mut hup_p = [0i32; 2];
+    assert_eq!(call(59, hup_p.as_mut_ptr() as usize, 0, 0), 0);
+    let zero_ev = EpollEvent {
+        events: 0,
+        _pad: 0,
+        data: 0x106,
+    };
+    assert_eq!(
+        call6(
+            21,
+            [
+                inner_ep as usize,
+                1,
+                hup_p[0] as usize,
+                (&zero_ev as *const EpollEvent) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(call(57, hup_p[1] as usize, 0, 0), 0); // 关闭写端触发 EPOLLHUP
+    assert_eq!(
+        call6(
+            22,
+            [outer_ep as usize, out_ev.as_mut_ptr() as usize, 2, 0, 0, 0]
+        ),
+        1
+    );
+    assert_eq!(call(57, hup_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, nest_tf2 as usize, 0, 0), 0);
+    assert_eq!(call(57, nest_tf as usize, 0, 0), 0);
+    assert_eq!(call(57, nest_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, nest_p[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, inner_ep as usize, 0, 0), 0);
+    assert_eq!(call(57, outer_ep as usize, 0, 0), 0);
+
+    // 8. 两个定时器共用 SIGUSR1 不丢通知 + sigsuspend 下 SI_TIMER overrun 不归零 +
+    //    SIGEV_THREAD_ID 跨线程投递 + execve 撤回旧 SI_TIMER + 定时器 SIGCONT 唤醒 SIGSTOP。
+    let pt_child = fork();
+    if pt_child == 0 {
+        let mask_usr1: u64 = 1 << (10 - 1);
+        assert_eq!(
+            call6(135, [0, (&mask_usr1 as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        );
+        let mut t1 = -1i32;
+        let mut t2 = -1i32;
+        let sev1 = Sigevent {
+            sigev_value: 111,
+            sigev_signo: 10,
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        let sev2 = Sigevent {
+            sigev_value: 222,
+            sigev_signo: 10,
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev1 as *const Sigevent) as usize,
+                (&mut t1 as *mut i32) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev2 as *const Sigevent) as usize,
+                (&mut t2 as *mut i32) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            call6(
+                110,
+                [
+                    t1 as usize,
+                    1,
+                    (&abs_past as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            call6(
+                110,
+                [
+                    t2 as usize,
+                    1,
+                    (&abs_past as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let mut si1 = SigInfoTimer::zeroed();
+        let mut si2 = SigInfoTimer::zeroed();
+        assert_eq!(
+            call6(
+                137,
+                [
+                    (&mask_usr1 as *const u64) as usize,
+                    (&mut si1 as *mut SigInfoTimer) as usize,
+                    (&ts_zero as *const Timespec) as usize,
+                    8,
+                    0,
+                    0,
+                ]
+            ),
+            10
+        );
+        assert_eq!(
+            call6(
+                137,
+                [
+                    (&mask_usr1 as *const u64) as usize,
+                    (&mut si2 as *mut SigInfoTimer) as usize,
+                    (&ts_zero as *const Timespec) as usize,
+                    8,
+                    0,
+                    0,
+                ]
+            ),
+            10
+        );
+        let v1 = si1.si_value;
+        let v2 = si2.si_value;
+        assert!((v1 == 111 && v2 == 222) || (v1 == 222 && v2 == 111));
+        assert_eq!(call(111, t1 as usize, 0, 0), 0);
+        assert_eq!(call(111, t2 as usize, 0, 0), 0);
+
+        // sigsuspend 下 SI_TIMER overrun 不归零。
+        TIMER_SEEN_OVERRUN.store(0, Ordering::SeqCst);
+        let act = KernelSigAction {
+            sa_handler: timer_overrun_handler as *const () as usize,
+            sa_flags: 4, // SA_SIGINFO
+            sa_mask: 0,
+        };
+        assert_eq!(
+            call6(
+                134,
+                [10, (&act as *const KernelSigAction) as usize, 0, 8, 0, 0]
+            ),
+            0
+        );
+        let mut ov_t = -1i32;
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev1 as *const Sigevent) as usize,
+                (&mut ov_t as *mut i32) as usize,
+            ),
+            0
+        );
+        let ov_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 2_000_000,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 2_000_000,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    ov_t as usize,
+                    0,
+                    (&ov_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            call(101, (&sleep_10ms as *const Timespec) as usize, 0, 0),
+            0
+        );
+        let empty_mask = 0u64;
+        assert_eq!(
+            call(133, (&empty_mask as *const u64) as usize, 8, 0),
+            -4 // EINTR
+        );
+        assert!(TIMER_SEEN_OVERRUN.load(Ordering::SeqCst) >= 1);
+        let ov_before_disarm = call(109, ov_t as usize, 0, 0);
+        assert!(ov_before_disarm >= 1);
+        // timer_settime 停表不得清零最近一次已投递信号的 last_overrun。
+        let disarm_spec = Itimerspec::default();
+        assert_eq!(
+            call6(
+                110,
+                [
+                    ov_t as usize,
+                    0,
+                    (&disarm_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        assert_eq!(call(109, ov_t as usize, 0, 0), ov_before_disarm);
+        assert_eq!(call(111, ov_t as usize, 0, 0), 0);
+
+        // SIGEV_THREAD_ID 跨线程投递。
+        let mask_usr2: u64 = 1 << (12 - 1);
+        assert_eq!(
+            call6(135, [0, (&mask_usr2 as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        );
+        THREAD_MODE.store(3, Ordering::SeqCst);
+        THREAD_STATE.store(0, Ordering::SeqCst);
+        let tstack = call6(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
+        assert_ne!(tstack as isize, -1);
+        let ctid = unsafe {
+            clone_worker(
+                0x10f00, // CLONE_VM|FS|FILES|SIGHAND|THREAD
+                tstack + 32768,
+                0,
+                0,
+                0,
+            )
+        };
+        assert!(ctid > 0);
+        let mut dir_t = -1i32;
+        let sev_tid = Sigevent {
+            sigev_value: 0x55aa,
+            sigev_signo: 12, // SIGUSR2
+            sigev_notify: 4, // SIGEV_THREAD_ID
+            sigev_notify_tid: ctid as i32,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev_tid as *const Sigevent) as usize,
+                (&mut dir_t as *mut i32) as usize,
+            ),
+            0
+        );
+        let dir_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 3_000_000,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    dir_t as usize,
+                    0,
+                    (&dir_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        while THREAD_STATE.load(Ordering::SeqCst) == 0 {
+            call(98, THREAD_STATE.as_ptr() as usize, 128, 0);
+        }
+        assert_eq!(THREAD_STATE.load(Ordering::SeqCst), 1);
+        assert_eq!(call(111, dir_t as usize, 0, 0), 0);
+        assert_eq!(call(215, tstack, 32768, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(pt_child), 0);
+
+    // execve 撤回队列中旧 SI_TIMER（保留普通 kill 信号）。
+    let exec_t = fork();
+    if exec_t == 0 {
+        let mask_both: u64 = (1 << (10 - 1)) | (1 << (12 - 1));
+        assert_eq!(
+            call6(135, [0, (&mask_both as *const u64) as usize, 0, 8, 0, 0]),
+            0
+        );
+        let mut etid = -1i32;
+        let sev_ex = Sigevent {
+            sigev_value: 0x777,
+            sigev_signo: 10, // SIGUSR1
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev_ex as *const Sigevent) as usize,
+                (&mut etid as *mut i32) as usize,
+            ),
+            0
+        );
+        assert_eq!(
+            call6(
+                110,
+                [
+                    etid as usize,
+                    1,
+                    (&abs_past as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let me = call(172, 0, 0, 0);
+        assert_eq!(call(129, me as usize, 12, 0), 0); // 普通 kill(SIGUSR2)
+        let name = c"/init".as_ptr() as usize;
+        let argv = [name, c"exec-timer".as_ptr() as usize, 0];
+        call(221, name, argv.as_ptr() as usize, 0);
+        exit(116);
+    }
+    assert_eq!(wait(exec_t), 0);
+
+    // 定时器触发 SIGCONT 唤醒处于 SIGSTOP 的子进程。
+    let stop_c = fork();
+    if stop_c == 0 {
+        let mut ct = -1i32;
+        let sev_cont = Sigevent {
+            sigev_value: 0,
+            sigev_signo: 18, // SIGCONT
+            sigev_notify: 0,
+            sigev_notify_tid: 0,
+            _pad: [0; 11],
+        };
+        assert_eq!(
+            call(
+                107,
+                1,
+                (&sev_cont as *const Sigevent) as usize,
+                (&mut ct as *mut i32) as usize,
+            ),
+            0
+        );
+        let cont_spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: 0,
+                tv_nsec: 15_000_000,
+            },
+        };
+        assert_eq!(
+            call6(
+                110,
+                [
+                    ct as usize,
+                    0,
+                    (&cont_spec as *const Itimerspec) as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            ),
+            0
+        );
+        let me = call(172, 0, 0, 0);
+        assert_eq!(call(129, me as usize, 19, 0), 0); // SIGSTOP
+        exit(0);
+    }
+    let mut stop_st = 0i32;
+    assert_eq!(
+        call6(
+            260,
+            [
+                stop_c as usize,
+                (&mut stop_st as *mut i32) as usize,
+                2,
+                0,
+                0,
+                0
+            ]
+        ),
+        stop_c
+    ); // WUNTRACED
+    assert_eq!(stop_st & 0xff, 0x7f);
+    assert_eq!((stop_st >> 8) & 0xff, 19);
+    assert_eq!(wait(stop_c), 0);
+
+    write(1, b"user: eventfd/timerfd/epoll/posix-timers ok\n");
 }
 
 fn check_proc_file_pipe_primitives() {
@@ -3223,6 +5268,49 @@ fn check_job_control() {
 static THREAD_TID: AtomicU32 = AtomicU32::new(0);
 static THREAD_STATE: AtomicU32 = AtomicU32::new(0);
 static THREAD_MODE: AtomicU32 = AtomicU32::new(0);
+static TIMER_SEEN_OVERRUN: AtomicU32 = AtomicU32::new(0);
+static EFD_READ_FD: AtomicU32 = AtomicU32::new(0);
+static EFD_READ_VAL: AtomicU32 = AtomicU32::new(0);
+static SEM_UNDO_TARGET: AtomicU32 = AtomicU32::new(0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigInfoTimer {
+    si_signo: i32,
+    si_errno: i32,
+    si_code: i32,
+    _pad: i32,
+    si_tid: i32,
+    si_overrun: i32,
+    si_value: u64,
+    _tail: [u8; 96],
+}
+const _: () = assert!(core::mem::size_of::<SigInfoTimer>() == 128);
+const _: () = assert!(core::mem::offset_of!(SigInfoTimer, si_code) == 8);
+const _: () = assert!(core::mem::offset_of!(SigInfoTimer, si_overrun) == 20);
+const _: () = assert!(core::mem::offset_of!(SigInfoTimer, si_value) == 24);
+
+impl SigInfoTimer {
+    const fn zeroed() -> Self {
+        Self {
+            si_signo: 0,
+            si_errno: 0,
+            si_code: 0,
+            _pad: 0,
+            si_tid: 0,
+            si_overrun: 0,
+            si_value: 0,
+            _tail: [0; 96],
+        }
+    }
+}
+
+extern "C" fn timer_overrun_handler(_sig: i32, info: *const SigInfoTimer, _uc: *const u8) {
+    let ov = unsafe { (*info).si_overrun };
+    if ov > 0 {
+        TIMER_SEEN_OVERRUN.store(ov as u32, Ordering::SeqCst);
+    }
+}
 static TLS_VALUE: usize = 0x51a7;
 #[unsafe(no_mangle)]
 extern "C" fn runtime_thread() -> ! {
@@ -3241,6 +5329,52 @@ extern "C" fn runtime_thread() -> ! {
             let argv = [name, c"layout".as_ptr() as usize, 0];
             call(221, name, argv.as_ptr() as usize, 0);
             exit(118);
+        }
+        3 => {
+            let mask_usr2: u64 = 1 << (12 - 1);
+            let mut si = SigInfoTimer::zeroed();
+            let got = syscall(
+                137,
+                [
+                    (&mask_usr2 as *const u64) as usize,
+                    (&mut si as *mut SigInfoTimer) as usize,
+                    0,
+                    8,
+                    0,
+                    0,
+                ],
+            );
+            assert_eq!(got, 12);
+            assert_eq!(si.si_code, -2);
+            assert_eq!(si.si_value, 0x55aa);
+            THREAD_STATE.store(1, Ordering::SeqCst);
+            call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
+            exit(0);
+        }
+        4 => {
+            let fd = EFD_READ_FD.load(Ordering::SeqCst) as usize;
+            let mut buf = [0u8; 8];
+            assert_eq!(read(fd, &mut buf), 8);
+            EFD_READ_VAL.store(u64::from_le_bytes(buf) as u32, Ordering::SeqCst);
+            THREAD_STATE.store(1, Ordering::SeqCst);
+            call(98, THREAD_STATE.as_ptr() as usize, 129, 1);
+            exit(0);
+        }
+        5 => {
+            #[repr(C)]
+            struct SemOpBuf {
+                sem_num: u16,
+                sem_op: i16,
+                sem_flg: i16,
+            }
+            let semid = SEM_UNDO_TARGET.load(Ordering::SeqCst) as usize;
+            let dec = [SemOpBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: 0x1000, // SEM_UNDO
+            }];
+            assert_eq!(call(193, semid, dec.as_ptr() as usize, 1), 0);
+            exit(0);
         }
         _ => {}
     }
@@ -3599,6 +5733,14 @@ extern "C" fn start(stack: *const usize) -> ! {
                 assert_eq!(read(0, &mut ack), 1);
                 exit(0);
             }
+            b"exec-timer" => {
+                let mut pend = 0u64;
+                assert_eq!(call(136, (&mut pend as *mut u64) as usize, 8, 0), 0);
+                // 旧 SI_TIMER (SIGUSR1 = 10) 必须被 execve 撤回，普通 kill (SIGUSR2 = 12) 应保留。
+                assert_eq!(pend & (1 << (10 - 1)), 0);
+                assert_ne!(pend & (1 << (12 - 1)), 0);
+                exit(0);
+            }
             _ => {}
         }
     }
@@ -3654,6 +5796,9 @@ extern "C" fn start(stack: *const usize) -> ! {
             b"user: supplementary groups and exec credentials",
             check_exec_credentials,
         ),
+        probe(b"user: sysv ipc", check_sysv_ipc),
+        probe(b"user: loop block device", check_loop_device),
+        probe(b"user: procfs sys maps and fd", check_procfs_unify),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();
@@ -3837,4 +5982,3546 @@ fn ticks() -> usize {
         asm!("rdtime {}", out(reg) value, options(nomem, nostack));
     }
     value
+}
+
+fn check_sysv_ipc() {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Ipc64Perm {
+        key: i32,
+        uid: u32,
+        gid: u32,
+        cuid: u32,
+        cgid: u32,
+        mode: u32,
+        seq: u16,
+        _pad2: u16,
+        _pad3: u32,
+        _unused1: u64,
+        _unused2: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Msqid64Ds {
+        msg_perm: Ipc64Perm,
+        msg_stime: i64,
+        msg_rtime: i64,
+        msg_ctime: i64,
+        msg_cbytes: u64,
+        msg_qnum: u64,
+        msg_qbytes: u64,
+        msg_lspid: i32,
+        msg_lrpid: i32,
+        _unused4: u64,
+        _unused5: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Semid64Ds {
+        sem_perm: Ipc64Perm,
+        sem_otime: i64,
+        sem_ctime: i64,
+        sem_nsems: u64,
+        _unused3: u64,
+        _unused4: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Shmid64Ds {
+        shm_perm: Ipc64Perm,
+        shm_segsz: u64,
+        shm_atime: i64,
+        shm_dtime: i64,
+        shm_ctime: i64,
+        shm_cpid: i32,
+        shm_lpid: i32,
+        shm_nattch: u64,
+        _unused4: u64,
+        _unused5: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ShmInfo64 {
+        shmmax: u64,
+        shmmin: u64,
+        shmmni: u64,
+        shmseg: u64,
+        shmall: u64,
+        _unused1: u64,
+        _unused2: u64,
+        _unused3: u64,
+        _unused4: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ShmInfo {
+        used_ids: i32,
+        _pad: u32,
+        shm_tot: u64,
+        shm_rss: u64,
+        shm_swp: u64,
+        swap_attempts: u64,
+        swap_successes: u64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MsgInfo {
+        msgpool: i32,
+        msgmap: i32,
+        msgmax: i32,
+        msgmnb: i32,
+        msgmni: i32,
+        msgssz: i32,
+        msgtql: i32,
+        msgseg: u16,
+        _pad: u16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SemInfo {
+        semmap: i32,
+        semmni: i32,
+        semmns: i32,
+        semmnu: i32,
+        semmsl: i32,
+        semopm: i32,
+        semume: i32,
+        semusz: i32,
+        semvmx: i32,
+        semaem: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SemBuf {
+        sem_num: u16,
+        sem_op: i16,
+        sem_flg: i16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MsgBuf16 {
+        mtype: i64,
+        mtext: [u8; 16],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    const _: () = assert!(core::mem::size_of::<Ipc64Perm>() == 48);
+    const _: () = assert!(core::mem::size_of::<Msqid64Ds>() == 120);
+    const _: () = assert!(core::mem::size_of::<Semid64Ds>() == 88);
+    const _: () = assert!(core::mem::size_of::<Shmid64Ds>() == 112);
+    const _: () = assert!(core::mem::size_of::<ShmInfo64>() == 72);
+    const _: () = assert!(core::mem::size_of::<ShmInfo>() == 48);
+    const _: () = assert!(core::mem::size_of::<MsgInfo>() == 32);
+    const _: () = assert!(core::mem::size_of::<SemInfo>() == 40);
+    const _: () = assert!(core::mem::size_of::<SemBuf>() == 6);
+
+    const NR_MSGGET: usize = 186;
+    const NR_MSGCTL: usize = 187;
+    const NR_MSGRCV: usize = 188;
+    const NR_MSGSND: usize = 189;
+    const NR_SEMGET: usize = 190;
+    const NR_SEMCTL: usize = 191;
+    const NR_SEMTIMEDOP: usize = 192;
+    const NR_SEMOP: usize = 193;
+    const NR_SHMGET: usize = 194;
+    const NR_SHMCTL: usize = 195;
+    const NR_SHMAT: usize = 196;
+    const NR_SHMDT: usize = 197;
+
+    const IPC_CREAT: usize = 0o1000;
+    const IPC_EXCL: usize = 0o2000;
+    const IPC_NOWAIT: usize = 0o4000;
+    const IPC_RMID: usize = 0;
+    const IPC_SET: usize = 1;
+    const IPC_STAT: usize = 2;
+    const IPC_INFO: usize = 3;
+    const MSG_NOERROR: usize = 0o10000;
+    const MSG_EXCEPT: usize = 0o20000;
+    const MSG_STAT: usize = 11;
+    const MSG_INFO: usize = 12;
+    const MSG_STAT_ANY: usize = 13;
+    const SEM_UNDO: i16 = 0x1000;
+    const SEM_GETPID: usize = 11;
+    const SEM_GETVAL: usize = 12;
+    const SEM_GETALL: usize = 13;
+    const SEM_GETNCNT: usize = 14;
+    const SEM_GETZCNT: usize = 15;
+    const SEM_SETVAL: usize = 16;
+    const SEM_SETALL: usize = 17;
+    const SEM_STAT: usize = 18;
+    const SEM_INFO: usize = 19;
+    const SEM_STAT_ANY: usize = 20;
+    const SHM_LOCK: usize = 11;
+    const SHM_UNLOCK: usize = 12;
+    const SHM_STAT: usize = 13;
+    const SHM_INFO: usize = 14;
+    const SHM_STAT_ANY: usize = 15;
+
+    // 1. 消息队列：创建、跨进程阻塞收发、msgtyp 选择、qbytes==0 0B 拒绝、EFAULT 不消费、EIDRM、权限与统计。
+    let mkey = 0x51a0_0001usize;
+    assert_eq!(call(NR_MSGGET, mkey, 0o600, 0), -2); // ENOENT
+    let msqid = call(NR_MSGGET, mkey, IPC_CREAT | IPC_EXCL | 0o600, 0);
+    assert!(msqid > 0);
+    assert_eq!(call(NR_MSGGET, mkey, IPC_CREAT | IPC_EXCL | 0o600, 0), -17); // EEXIST
+    assert_eq!(call(NR_MSGGET, mkey, 0o600, 0), msqid);
+
+    // 跨进程阻塞 msgrcv + msgsnd 唤醒
+    let child = fork();
+    if child == 0 {
+        let mut rbuf = MsgBuf16 {
+            mtype: 0,
+            mtext: [0; 16],
+        };
+        let n = syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut rbuf as *mut MsgBuf16) as usize,
+                16,
+                7,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(n, 5);
+        assert_eq!(rbuf.mtype, 7);
+        assert_eq!(&rbuf.mtext[..5], b"hello");
+        exit(0);
+    }
+    let sbuf = MsgBuf16 {
+        mtype: 7,
+        mtext: *b"hello\0\0\0\0\0\0\0\0\0\0\0",
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&sbuf as *const MsgBuf16) as usize,
+                5,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(wait(child), 0);
+
+    // msgtyp < 0 / MSG_EXCEPT / E2BIG / MSG_NOERROR / EFAULT 不消费消息
+    let m10 = MsgBuf16 {
+        mtype: 10,
+        mtext: *b"ten-payload\0\0\0\0\0",
+    };
+    let m3 = MsgBuf16 {
+        mtype: 3,
+        mtext: *b"three\0\0\0\0\0\0\0\0\0\0\0",
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&m10 as *const MsgBuf16) as usize,
+                11,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&m3 as *const MsgBuf16) as usize,
+                5,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    // 坏指针 msgrcv 返 EFAULT 且不消耗消息
+    assert_eq!(
+        syscall(NR_MSGRCV, [msqid as usize, 0, 16, 3, IPC_NOWAIT, 0]),
+        -14
+    );
+    // E2BIG
+    let mut small = MsgBuf16 {
+        mtype: 0,
+        mtext: [0; 16],
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut small as *mut MsgBuf16) as usize,
+                2,
+                (-5isize) as usize,
+                IPC_NOWAIT,
+                0,
+            ]
+        ),
+        -7
+    );
+    // msgtyp = -5 选中 mtype == 3，带 MSG_NOERROR 截断读取 2 字节
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut small as *mut MsgBuf16) as usize,
+                2,
+                (-5isize) as usize,
+                IPC_NOWAIT | MSG_NOERROR,
+                0,
+            ]
+        ),
+        2
+    );
+    assert_eq!(small.mtype, 3);
+    assert_eq!(&small.mtext[..2], b"th");
+    // MSG_EXCEPT 匹配非 99 的 mtype == 10
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut small as *mut MsgBuf16) as usize,
+                16,
+                99,
+                IPC_NOWAIT | MSG_EXCEPT,
+                0,
+            ]
+        ),
+        11
+    );
+    assert_eq!(small.mtype, 10);
+    assert_eq!(&small.mtext[..11], b"ten-payload");
+
+    // IPC_STAT / MSG_STAT / MSG_INFO / IPC_SET (qbytes=0 -> 0B msgsnd 返 EAGAIN)
+    let mut mds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            msqid as usize,
+            IPC_STAT,
+            (&mut mds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(mds.msg_perm.key, mkey as i32);
+    assert_eq!(mds.msg_qnum, 0);
+    let mut minfo = MsgInfo::default();
+    assert!(
+        call(
+            NR_MSGCTL,
+            0,
+            IPC_INFO,
+            (&mut minfo as *mut MsgInfo) as usize
+        ) >= 0
+    );
+    assert_eq!(minfo.msgmax, 8192);
+    assert!(
+        call(
+            NR_MSGCTL,
+            0,
+            MSG_INFO,
+            (&mut minfo as *mut MsgInfo) as usize
+        ) >= 0
+    );
+    assert!(minfo.msgpool >= 1);
+    let mut stat_ds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            0,
+            MSG_STAT,
+            (&mut stat_ds as *mut Msqid64Ds) as usize
+        ),
+        msqid
+    );
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            0,
+            MSG_STAT_ANY,
+            (&mut stat_ds as *mut Msqid64Ds) as usize
+        ),
+        msqid
+    );
+    mds.msg_qbytes = 0;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            msqid as usize,
+            IPC_SET,
+            (&mds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                msqid as usize,
+                (&sbuf as *const MsgBuf16) as usize,
+                0,
+                IPC_NOWAIT,
+                0,
+                0,
+            ]
+        ),
+        -11
+    );
+
+    // 阻塞中的 msgrcv 遇到 IPC_RMID 返 EIDRM (-43)
+    let mut p_rm = [-1i32; 2];
+    assert_eq!(call(59, p_rm.as_mut_ptr() as usize, 0, 0), 0);
+    let rm_child = fork();
+    if rm_child == 0 {
+        call(57, p_rm[0] as usize, 0, 0);
+        assert_eq!(write(p_rm[1] as usize, b"R"), 1);
+        call(57, p_rm[1] as usize, 0, 0);
+        let mut rbuf = MsgBuf16 {
+            mtype: 0,
+            mtext: [0; 16],
+        };
+        let r = syscall(
+            NR_MSGRCV,
+            [
+                msqid as usize,
+                (&mut rbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(r, -43); // EIDRM
+        exit(0);
+    }
+    call(57, p_rm[1] as usize, 0, 0);
+    let mut tok = [0u8; 1];
+    assert_eq!(read(p_rm[0] as usize, &mut tok), 1);
+    call(57, p_rm[0] as usize, 0, 0);
+    // 让子进程进入 msgrcv 阻塞态后再删除队列
+    for _ in 0..8 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(call(NR_MSGCTL, msqid as usize, IPC_RMID, 0), 0);
+    assert_eq!(wait(rm_child), 0);
+
+    // 补充组权限校验（非属主同组可访问，非组员拒 EACCES，非属主 IPC_RMID 拒 EPERM）
+    let gkey = 0x51a0_0002usize;
+    let gmsq = call(NR_MSGGET, gkey, IPC_CREAT | 0o060, 0);
+    assert!(gmsq > 0);
+    let mut gds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            gmsq as usize,
+            IPC_STAT,
+            (&mut gds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    gds.msg_perm.gid = 200;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            gmsq as usize,
+            IPC_SET,
+            (&gds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    let gchild = fork();
+    if gchild == 0 {
+        let groups = [200u32];
+        assert_eq!(call(159, 1, groups.as_ptr() as usize, 0), 0); // setgroups([200])
+        assert_eq!(call(144, 1000, 1000, 0), 0); // setgid(1000)
+        assert_eq!(call(146, 1000, 1000, 0), 0); // setuid(1000)
+        assert_eq!(
+            syscall(
+                NR_MSGSND,
+                [
+                    gmsq as usize,
+                    (&sbuf as *const MsgBuf16) as usize,
+                    4,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(call(NR_MSGCTL, gmsq as usize, IPC_RMID, 0), -1); // EPERM
+        exit(0);
+    }
+    assert_eq!(wait(gchild), 0);
+    let gdeny = fork();
+    if gdeny == 0 {
+        assert_eq!(call(159, 0, 0, 0), 0);
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        assert_eq!(
+            syscall(
+                NR_MSGSND,
+                [
+                    gmsq as usize,
+                    (&sbuf as *const MsgBuf16) as usize,
+                    4,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            -13
+        ); // EACCES
+        exit(0);
+    }
+    assert_eq!(wait(gdeny), 0);
+    assert_eq!(call(NR_MSGCTL, gmsq as usize, IPC_RMID, 0), 0);
+
+    // 2. 信号量：88 字节 Semid64Ds 防踩栈哨兵、SEM_GETNCNT/ZCNT、semtimedop、SEM_UNDO 退出恢复与 EIDRM。
+    #[repr(C)]
+    struct SemDsGuarded {
+        ds: Semid64Ds,
+        canary: [u8; 32],
+    }
+    let semid = call(NR_SEMGET, 0, 2, IPC_CREAT | 0o600);
+    assert!(semid > 0);
+    let mut guarded = SemDsGuarded {
+        ds: Semid64Ds::default(),
+        canary: [0x5au8; 32],
+    };
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                semid as usize,
+                0,
+                IPC_STAT,
+                (&mut guarded.ds as *mut Semid64Ds) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(guarded.ds.sem_nsems, 2);
+    assert_eq!(guarded.canary, [0x5au8; 32]); // 严格 88 字节，不越界踩栈
+
+    let mut sinfo = SemInfo::default();
+    assert!(
+        syscall(
+            NR_SEMCTL,
+            [0, 0, IPC_INFO, (&mut sinfo as *mut SemInfo) as usize, 0, 0]
+        ) >= 0
+    );
+    assert_eq!(sinfo.semvmx, 32767);
+    assert!(
+        syscall(
+            NR_SEMCTL,
+            [0, 0, SEM_INFO, (&mut sinfo as *mut SemInfo) as usize, 0, 0]
+        ) >= 0
+    );
+    assert!(sinfo.semusz >= 1);
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                0,
+                0,
+                SEM_STAT,
+                (&mut guarded.ds as *mut Semid64Ds) as usize,
+                0,
+                0,
+            ]
+        ),
+        semid
+    );
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                0,
+                0,
+                SEM_STAT_ANY,
+                (&mut guarded.ds as *mut Semid64Ds) as usize,
+                0,
+                0,
+            ]
+        ),
+        semid
+    );
+
+    // SETALL / GETALL
+    let init_vals = [1u16, 1u16];
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                semid as usize,
+                0,
+                SEM_SETALL,
+                init_vals.as_ptr() as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    let mut got_vals = [0u16; 2];
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                semid as usize,
+                0,
+                SEM_GETALL,
+                got_vals.as_mut_ptr() as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(got_vals, [1, 1]);
+
+    // semtimedop 零超时立即满足 -> 0；不可满足 -> EAGAIN
+    let zero_ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let op_dec0 = [SemBuf {
+        sem_num: 0,
+        sem_op: -1,
+        sem_flg: 0,
+    }];
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                semid as usize,
+                op_dec0.as_ptr() as usize,
+                1,
+                (&zero_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                semid as usize,
+                op_dec0.as_ptr() as usize,
+                1,
+                (&zero_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        -11
+    );
+
+    // 多操作阻塞：sem[0]==0, sem[1]==1，操作 [{0, 0}, {1, 0}] 实际阻塞在 sem[1]==0，仅计入 sem[1] 的 zcnt
+    let mut p_sem = [-1i32; 2];
+    assert_eq!(call(59, p_sem.as_mut_ptr() as usize, 0, 0), 0);
+    let sem_waiter = fork();
+    if sem_waiter == 0 {
+        call(57, p_sem[0] as usize, 0, 0);
+        assert_eq!(write(p_sem[1] as usize, b"S"), 1);
+        call(57, p_sem[1] as usize, 0, 0);
+        let ops = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: 0,
+                sem_flg: 0,
+            },
+            SemBuf {
+                sem_num: 1,
+                sem_op: 0,
+                sem_flg: 0,
+            },
+        ];
+        assert_eq!(call(NR_SEMOP, semid as usize, ops.as_ptr() as usize, 2), 0);
+        exit(0);
+    }
+    call(57, p_sem[1] as usize, 0, 0);
+    assert_eq!(read(p_sem[0] as usize, &mut tok), 1);
+    call(57, p_sem[0] as usize, 0, 0);
+    for _ in 0..8 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_GETZCNT, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 1, SEM_GETZCNT, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 1, SEM_GETNCNT, 0, 0, 0]),
+        0
+    );
+    // 将 sem[1] 归零唤醒子进程
+    let op_dec1 = [SemBuf {
+        sem_num: 1,
+        sem_op: -1,
+        sem_flg: 0,
+    }];
+    assert_eq!(
+        call(NR_SEMOP, semid as usize, op_dec1.as_ptr() as usize, 1),
+        0
+    );
+    assert_eq!(wait(sem_waiter), 0);
+
+    // SEM_UNDO 子进程退出恢复信号量并更新 sempid
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_SETVAL, 5, 0, 0]),
+        0
+    );
+    let undo_child = fork();
+    if undo_child == 0 {
+        let ops = [SemBuf {
+            sem_num: 0,
+            sem_op: -2,
+            sem_flg: SEM_UNDO,
+        }];
+        assert_eq!(call(NR_SEMOP, semid as usize, ops.as_ptr() as usize, 1), 0);
+        exit(0);
+    }
+    assert_eq!(wait(undo_child), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_GETVAL, 0, 0, 0]),
+        5
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, SEM_GETPID, 0, 0, 0]),
+        undo_child
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [semid as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // 3. 共享内存：ShmInfo64 (72B)、SHM_INFO (48B)、SHM_DEST、SHM_LOCK/UNLOCK、权限与 STAT_ANY。
+    let skey = 0x51a0_0003usize;
+    let shmid = call(NR_SHMGET, skey, 4096, IPC_CREAT | IPC_EXCL | 0o600);
+    assert!(shmid > 0);
+    let addr = call(NR_SHMAT, shmid as usize, 0, 0);
+    assert!(addr > 0);
+    unsafe { *(addr as *mut u32) = 0x1234_5678 };
+
+    assert_eq!(call(NR_SHMCTL, shmid as usize, SHM_LOCK, 0), 0);
+    let mut shds = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            shmid as usize,
+            IPC_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(shds.shm_segsz, 4096);
+    assert_eq!(shds.shm_nattch, 1);
+    assert_ne!(shds.shm_perm.mode & 0o2000, 0); // SHM_LOCKED
+    assert_eq!(call(NR_SHMCTL, shmid as usize, SHM_UNLOCK, 0), 0);
+
+    let mut shinfo64 = ShmInfo64::default();
+    assert!(
+        call(
+            NR_SHMCTL,
+            0,
+            IPC_INFO,
+            (&mut shinfo64 as *mut ShmInfo64) as usize
+        ) >= 0
+    );
+    assert_eq!(shinfo64.shmmin, 1);
+    assert_eq!(shinfo64.shmmni, 4096);
+    let mut shinfo = ShmInfo::default();
+    assert!(
+        call(
+            NR_SHMCTL,
+            0,
+            SHM_INFO,
+            (&mut shinfo as *mut ShmInfo) as usize
+        ) >= 0
+    );
+    assert!(shinfo.used_ids >= 1 && shinfo.shm_tot >= 1);
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            0,
+            SHM_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        shmid
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            0,
+            SHM_STAT_ANY,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        shmid
+    );
+
+    // 非属主拒 SHM_STAT/IPC_RMID，放行 SHM_STAT_ANY
+    let shm_other = fork();
+    if shm_other == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        let mut d = Shmid64Ds::default();
+        assert_eq!(
+            call(NR_SHMCTL, 0, SHM_STAT, (&mut d as *mut Shmid64Ds) as usize),
+            -13
+        );
+        assert_eq!(
+            call(
+                NR_SHMCTL,
+                0,
+                SHM_STAT_ANY,
+                (&mut d as *mut Shmid64Ds) as usize
+            ),
+            shmid
+        );
+        assert_eq!(call(NR_SHMCTL, shmid as usize, IPC_RMID, 0), -1);
+        exit(0);
+    }
+    assert_eq!(wait(shm_other), 0);
+
+    // IPC_RMID 在 nattach > 0 时标记 SHM_DEST 且允许继续 shmat，但按 key shmget 返 ENOENT
+    assert_eq!(call(NR_SHMCTL, shmid as usize, IPC_RMID, 0), 0);
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            shmid as usize,
+            IPC_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_ne!(shds.shm_perm.mode & 0o1000, 0); // SHM_DEST
+    assert_eq!(shds.shm_perm.key, 0); // IPC_RMID 清 key 为 IPC_PRIVATE
+    assert_eq!(call(NR_SHMGET, skey, 4096, 0o600), -2); // ENOENT
+    let addr2 = call(NR_SHMAT, shmid as usize, 0, 0);
+    assert!(addr2 > 0);
+    assert_eq!(unsafe { *(addr2 as *const u32) }, 0x1234_5678);
+    assert_eq!(call(NR_SHMDT, addr2 as usize, 0, 0), 0);
+    assert_eq!(call(NR_SHMDT, addr as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            shmid as usize,
+            IPC_STAT,
+            (&mut shds as *mut Shmid64Ds) as usize
+        ),
+        -22
+    ); // 已彻底回收
+
+    // 4. 边界回归：cmd=0x100 拒 EINVAL、IPC_SET 拒 u32::MAX、MSG_COPY、阻塞后收紧权限不踢错、
+    //    ipcperms 0o100 与 EACCES 优先、semtimedop 校验顺序与大 tv_sec、shm exit dtime 与跨段 SHM_LOCK。
+    const MSG_COPY: usize = 0o40000;
+    let q_edge = call(NR_MSGGET, 0x51a0_0004usize, IPC_CREAT | 0o600, 0);
+    assert!(q_edge > 0);
+    // cmd = 0x100 不得剥离为 IPC_RMID
+    assert_eq!(call(NR_MSGCTL, q_edge as usize, 0x100, 0), -22);
+    let mut bad_mds = Msqid64Ds::default();
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_STAT,
+            (&mut bad_mds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    bad_mds.msg_perm.uid = u32::MAX;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_SET,
+            (&bad_mds as *const Msqid64Ds) as usize
+        ),
+        -22
+    );
+    // MSG_COPY 校验与非破坏性按索引读取
+    let mc1 = MsgBuf16 {
+        mtype: 11,
+        mtext: *b"copy-first\0\0\0\0\0\0",
+    };
+    let mc2 = MsgBuf16 {
+        mtype: 22,
+        mtext: *b"copy-second\0\0\0\0\0",
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                q_edge as usize,
+                (&mc1 as *const MsgBuf16) as usize,
+                10,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                q_edge as usize,
+                (&mc2 as *const MsgBuf16) as usize,
+                11,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let mut cbuf = MsgBuf16 {
+        mtype: 0,
+        mtext: [0; 16],
+    };
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                MSG_COPY,
+                0,
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                MSG_COPY | IPC_NOWAIT | MSG_EXCEPT,
+                0,
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                1,
+                MSG_COPY | IPC_NOWAIT,
+                0,
+            ]
+        ),
+        11
+    );
+    assert_eq!(cbuf.mtype, 22);
+    assert_eq!(&cbuf.mtext[..11], b"copy-second");
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                2,
+                MSG_COPY | IPC_NOWAIT,
+                0,
+            ]
+        ),
+        -42
+    ); // ENOMSG
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_STAT,
+            (&mut bad_mds as *mut Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(bad_mds.msg_qnum, 2); // MSG_COPY 未消耗消息
+    // 消费两条消息后验证：非 root 阻塞在 msgrcv 期间 root 收紧权限为 0o000，唤醒仍成功
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                IPC_NOWAIT,
+                0,
+            ]
+        ),
+        10
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGRCV,
+            [
+                q_edge as usize,
+                (&mut cbuf as *mut MsgBuf16) as usize,
+                16,
+                0,
+                IPC_NOWAIT,
+                0,
+            ]
+        ),
+        11
+    );
+    bad_mds.msg_perm.mode = 0o666;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_SET,
+            (&bad_mds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    let mut p_perm = [-1i32; 2];
+    assert_eq!(call(59, p_perm.as_mut_ptr() as usize, 0, 0), 0);
+    let perm_waiter = fork();
+    if perm_waiter == 0 {
+        call(57, p_perm[0] as usize, 0, 0);
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        // 既有对象检 0o100 位返 EACCES
+        assert_eq!(call(NR_MSGGET, 0x51a0_0004usize, 0o100, 0), -13);
+        assert_eq!(write(p_perm[1] as usize, b"P"), 1);
+        call(57, p_perm[1] as usize, 0, 0);
+        let mut r = MsgBuf16 {
+            mtype: 0,
+            mtext: [0; 16],
+        };
+        assert_eq!(
+            syscall(
+                NR_MSGRCV,
+                [
+                    q_edge as usize,
+                    (&mut r as *mut MsgBuf16) as usize,
+                    16,
+                    11,
+                    0,
+                    0
+                ]
+            ),
+            10
+        );
+        assert_eq!(&r.mtext[..10], b"copy-first");
+        exit(0);
+    }
+    call(57, p_perm[1] as usize, 0, 0);
+    assert_eq!(read(p_perm[0] as usize, &mut tok), 1);
+    call(57, p_perm[0] as usize, 0, 0);
+    for _ in 0..8 {
+        call(124, 0, 0, 0);
+    }
+    bad_mds.msg_perm.mode = 0o000;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            q_edge as usize,
+            IPC_SET,
+            (&bad_mds as *const Msqid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MSGSND,
+            [
+                q_edge as usize,
+                (&mc1 as *const MsgBuf16) as usize,
+                10,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(wait(perm_waiter), 0);
+    assert_eq!(call(NR_MSGCTL, q_edge as usize, IPC_RMID, 0), 0);
+
+    // semop(-1, NULL, 1) -> EINVAL，semtimedop bad_ts 先于 NULL sops -> EINVAL，大 tv_sec 不报 EOVERFLOW，cmd=0x100 -> EINVAL
+    let s_edge = call(NR_SEMGET, 0x51a0_0005usize, 1, IPC_CREAT | 0o600);
+    assert!(s_edge > 0);
+    assert_eq!(call(NR_SEMOP, (-1isize) as usize, 0, 1), -22);
+    let bad_ts = Timespec {
+        tv_sec: -1,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                s_edge as usize,
+                0,
+                1,
+                (&bad_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        -22
+    );
+    let huge_ts = Timespec {
+        tv_sec: i64::MAX,
+        tv_nsec: 0,
+    };
+    let op_wait0 = [SemBuf {
+        sem_num: 0,
+        sem_op: 0,
+        sem_flg: 0,
+    }];
+    assert_eq!(
+        syscall(
+            NR_SEMTIMEDOP,
+            [
+                s_edge as usize,
+                op_wait0.as_ptr() as usize,
+                1,
+                (&huge_ts as *const Timespec) as usize,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_edge as usize, 0, 0x100, 0, 0, 0]),
+        -22
+    );
+    // 非 root semget(key, 超大 nsems, 0o400) 优先返 EACCES 而非 EINVAL
+    let sem_perm_child = fork();
+    if sem_perm_child == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        assert_eq!(call(NR_SEMGET, 0x51a0_0005usize, 10, 0o400), -13);
+        exit(0);
+    }
+    assert_eq!(wait(sem_perm_child), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_edge as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // shm：exit(0) 更新 dtime/lpid、shmget EACCES 优先于 size>seg.size、cmd=0x100 -> EINVAL、跨段 SHM_LOCK 累计 RLIMIT_MEMLOCK
+    let sh_edge = call(NR_SHMGET, 0x51a0_0006usize, 4096, IPC_CREAT | 0o600);
+    assert!(sh_edge > 0);
+    assert_eq!(call(NR_SHMCTL, sh_edge as usize, 0x100, 0), -22);
+    let sh_exit_child = fork();
+    if sh_exit_child == 0 {
+        let a = call(NR_SHMAT, sh_edge as usize, 0, 0);
+        assert!(a > 0);
+        exit(0);
+    }
+    assert_eq!(wait(sh_exit_child), 0);
+    let mut sh_after = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            sh_edge as usize,
+            IPC_STAT,
+            (&mut sh_after as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(sh_after.shm_lpid, sh_exit_child as i32);
+    assert_eq!(sh_after.shm_nattch, 0);
+    let sh_lock_child = fork();
+    if sh_lock_child == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        // 无权限叠加超大 size 优先返 EACCES
+        assert_eq!(call(NR_SHMGET, 0x51a0_0006usize, 8192, 0o400), -13);
+        // RLIMIT_MEMLOCK = 4096 时，两段 4 KiB shm 仅能锁定一段，重复锁同一段成功，锁第二段返 ENOMEM
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        let s1 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+        let s2 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+        assert!(s1 > 0 && s2 > 0);
+        assert_eq!(call(NR_SHMCTL, s1 as usize, SHM_LOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s1 as usize, SHM_LOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s2 as usize, SHM_LOCK, 0), -12); // ENOMEM
+        assert_eq!(call(NR_SHMCTL, s1 as usize, SHM_UNLOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s2 as usize, SHM_LOCK, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s1 as usize, IPC_RMID, 0), 0);
+        assert_eq!(call(NR_SHMCTL, s2 as usize, IPC_RMID, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(sh_lock_child), 0);
+    assert_eq!(call(NR_SHMCTL, sh_edge as usize, IPC_RMID, 0), 0);
+
+    // 5. Codex 评审 3 项回归：CLONE_SYSVSEM 共享 SEM_UNDO、0200 混合 semop 仅检写权限、SHM_LOCK 按 ruid 累计。
+    let s_share = call(NR_SEMGET, 0, 1, IPC_CREAT | 0o600);
+    assert!(s_share > 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_share as usize, 0, SEM_SETVAL, 1, 0, 0]),
+        0
+    );
+    let holder = fork();
+    if holder == 0 {
+        // CLONE_SYSVSEM (0x40000) | SIGCHLD (17)
+        let sub = call(220, 0x40000 | 17, 0, 0);
+        assert!(sub >= 0);
+        if sub == 0 {
+            let dec = [SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: SEM_UNDO,
+            }];
+            assert_eq!(
+                call(NR_SEMOP, s_share as usize, dec.as_ptr() as usize, 1),
+                0
+            );
+            exit(0);
+        }
+        assert_eq!(wait(sub), 0);
+        // 共享撤销表仍有存活持有者，子进程退出后信号量必须保持为 0
+        assert_eq!(
+            syscall(NR_SEMCTL, [s_share as usize, 0, SEM_GETVAL, 0, 0, 0]),
+            0
+        );
+        exit(0);
+    }
+    assert_eq!(wait(holder), 0);
+    // 最后一个持有者退出后才回滚恢复为 1
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_share as usize, 0, SEM_GETVAL, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_share as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // 非 root 仅 0200 写权限：混合 [+1, -1, 0] 成功，纯 [0] 返 EACCES
+    let w_child = fork();
+    if w_child == 0 {
+        assert_eq!(call(144, 1000, 1000, 0), 0);
+        assert_eq!(call(146, 1000, 1000, 0), 0);
+        let sw = call(NR_SEMGET, 0, 1, IPC_CREAT | 0o200);
+        assert!(sw > 0);
+        let mix = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: 1,
+                sem_flg: 0,
+            },
+            SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: 0,
+            },
+            SemBuf {
+                sem_num: 0,
+                sem_op: 0,
+                sem_flg: 0,
+            },
+        ];
+        assert_eq!(call(NR_SEMOP, sw as usize, mix.as_ptr() as usize, 3), 0);
+        let only_zero = [SemBuf {
+            sem_num: 0,
+            sem_op: 0,
+            sem_flg: 0,
+        }];
+        assert_eq!(
+            call(NR_SEMOP, sw as usize, only_zero.as_ptr() as usize, 1),
+            -13
+        );
+        assert_eq!(syscall(NR_SEMCTL, [sw as usize, 0, IPC_RMID, 0, 0, 0]), 0);
+        exit(0);
+    }
+    assert_eq!(wait(w_child), 0);
+
+    // 同真实 UID (1000)、不同有效 UID (1001 vs 1002) 跨段 SHM_LOCK 共享 4096 额度
+    let ruid_s1 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    let ruid_s2 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    assert!(ruid_s1 > 0 && ruid_s2 > 0);
+    let mut ds1 = Shmid64Ds::default();
+    let mut ds2 = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s1 as usize,
+            IPC_STAT,
+            (&mut ds1 as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s2 as usize,
+            IPC_STAT,
+            (&mut ds2 as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    ds1.shm_perm.uid = 1001;
+    ds2.shm_perm.uid = 1002;
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s1 as usize,
+            IPC_SET,
+            (&ds1 as *const Shmid64Ds) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            ruid_s2 as usize,
+            IPC_SET,
+            (&ds2 as *const Shmid64Ds) as usize
+        ),
+        0
+    );
+    let lock_e1 = fork();
+    if lock_e1 == 0 {
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(call(147, 1000, 1001, 1000), 0); // setresuid(1000, 1001, 1000)
+        assert_eq!(call(NR_SHMCTL, ruid_s1 as usize, SHM_LOCK, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(lock_e1), 0);
+    let lock_e2 = fork();
+    if lock_e2 == 0 {
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(call(147, 1000, 1002, 1000), 0); // setresuid(1000, 1002, 1000)
+        assert_eq!(call(NR_SHMCTL, ruid_s2 as usize, SHM_LOCK, 0), -12); // 同 ruid 超额 ENOMEM
+        exit(0);
+    }
+    assert_eq!(wait(lock_e2), 0);
+    assert_eq!(call(NR_SHMCTL, ruid_s1 as usize, IPC_RMID, 0), 0);
+    assert_eq!(call(NR_SHMCTL, ruid_s2 as usize, IPC_RMID, 0), 0);
+
+    // 6. 队长与 Codex 复审回归：负 id 入口返 EINVAL、SEM_UNDO 逐项当场校验 ERANGE、SHMALL 总页数上限 ENOSPC。
+    let neg_id = (-1isize) as usize;
+    assert_eq!(
+        call(
+            NR_MSGCTL,
+            neg_id,
+            IPC_INFO,
+            (&mut minfo as *mut MsgInfo) as usize
+        ),
+        -22
+    );
+    assert_eq!(call(NR_MSGCTL, neg_id, IPC_SET, 0), -22);
+    assert_eq!(
+        syscall(
+            NR_SEMCTL,
+            [
+                neg_id,
+                0,
+                IPC_INFO,
+                (&mut sinfo as *mut SemInfo) as usize,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [neg_id, 0, SEM_SETVAL, (-1isize) as usize, 0, 0]),
+        -22
+    );
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            neg_id,
+            IPC_INFO,
+            (&mut shinfo64 as *mut ShmInfo64) as usize
+        ),
+        -22
+    );
+    assert_eq!(call(NR_SHMCTL, neg_id, IPC_SET, 0), -22);
+
+    // SEM_UNDO 逐项当场校验 ERANGE（净增量为 0 的反向抵消与后续未就绪操作均须立即返 ERANGE）
+    let s_undo = call(NR_SEMGET, 0, 2, IPC_CREAT | 0o600);
+    assert!(s_undo > 0);
+    let uchild = fork();
+    if uchild == 0 {
+        assert_eq!(
+            syscall(NR_SEMCTL, [s_undo as usize, 0, SEM_SETVAL, 32767, 0, 0]),
+            0
+        );
+        let fill = [SemBuf {
+            sem_num: 0,
+            sem_op: -32767,
+            sem_flg: SEM_UNDO,
+        }];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, fill.as_ptr() as usize, 1),
+            0
+        );
+        // 先加 1 使 sem[0]==1（不带 SEM_UNDO，undo 仍为 +32767）
+        let bump = [SemBuf {
+            sem_num: 0,
+            sem_op: 1,
+            sem_flg: 0,
+        }];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, bump.as_ptr() as usize, 1),
+            0
+        );
+        // 同批反向抵消：第一步 undo=+32768 已越界，须立即返 ERANGE (-34)
+        let cancel_ops = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: SEM_UNDO,
+            },
+            SemBuf {
+                sem_num: 0,
+                sem_op: 1,
+                sem_flg: SEM_UNDO,
+            },
+        ];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, cancel_ops.as_ptr() as usize, 2),
+            -34
+        );
+        // 后续未就绪操作：第一步 undo=+32768 已越界，须返 ERANGE (-34) 而非 EAGAIN (-11)
+        let block_ops = [
+            SemBuf {
+                sem_num: 0,
+                sem_op: -1,
+                sem_flg: SEM_UNDO,
+            },
+            SemBuf {
+                sem_num: 1,
+                sem_op: -1,
+                sem_flg: IPC_NOWAIT as i16,
+            },
+        ];
+        assert_eq!(
+            call(NR_SEMOP, s_undo as usize, block_ops.as_ptr() as usize, 2),
+            -34
+        );
+        exit(0);
+    }
+    assert_eq!(wait(uchild), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_undo as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // SHMALL (64 MiB = 16384 页) 总页数上限强制校验：33 MiB + 33 MiB > 64 MiB -> ENOSPC (-28)
+    let big_bytes = 33 * 1024 * 1024;
+    let big1 = call(NR_SHMGET, 0, big_bytes, IPC_CREAT | 0o600);
+    assert!(big1 > 0);
+    assert_eq!(call(NR_SHMGET, 0, big_bytes, IPC_CREAT | 0o600), -28);
+    assert_eq!(call(NR_SHMCTL, big1 as usize, IPC_RMID, 0), 0);
+
+    // 不带 CLONE_SYSVSEM 的单线程退出须立即回滚其 SEM_UNDO（即使同线程组主线程仍存活）
+    let s_thr = call(NR_SEMGET, 0, 1, IPC_CREAT | 0o600);
+    assert!(s_thr > 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_thr as usize, 0, SEM_SETVAL, 1, 0, 0]),
+        0
+    );
+    let t_stack = syscall(222, [0, 32768, 3, 0x22, usize::MAX, 0]) as usize;
+    assert!(t_stack > 0);
+    SEM_UNDO_TARGET.store(s_thr as u32, Ordering::SeqCst);
+    THREAD_MODE.store(5, Ordering::SeqCst);
+    THREAD_TID.store(1, Ordering::SeqCst);
+    let tid_ptr = THREAD_TID.as_ptr() as usize;
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID (不含 CLONE_SYSVSEM 0x40000)
+    let ctid = unsafe { clone_worker(0x210f00, t_stack + 32768, 0, 0, tid_ptr) };
+    assert!(ctid > 0);
+    while THREAD_TID.load(Ordering::SeqCst) != 0 {
+        let _ = call(98, tid_ptr, 0, 1);
+    }
+    THREAD_MODE.store(0, Ordering::SeqCst);
+    assert_eq!(call(215, t_stack, 32768, 0), 0);
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_thr as usize, 0, SEM_GETVAL, 0, 0, 0]),
+        1
+    );
+    assert_eq!(
+        syscall(NR_SEMCTL, [s_thr as usize, 0, IPC_RMID, 0, 0, 0]),
+        0
+    );
+
+    // 特权进程 (ruid=1000, euid=0) 执行 SHM_LOCK 不计入 ruid=1000 的非 root 配额
+    let priv_s1 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    let priv_s2 = call(NR_SHMGET, 0, 4096, IPC_CREAT | 0o600);
+    assert!(priv_s1 > 0 && priv_s2 > 0);
+    let mut pds2 = Shmid64Ds::default();
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            priv_s2 as usize,
+            IPC_STAT,
+            (&mut pds2 as *mut Shmid64Ds) as usize
+        ),
+        0
+    );
+    pds2.shm_perm.uid = 1000;
+    assert_eq!(
+        call(
+            NR_SHMCTL,
+            priv_s2 as usize,
+            IPC_SET,
+            (&pds2 as *const Shmid64Ds) as usize
+        ),
+        0
+    );
+    let priv_locker = fork();
+    if priv_locker == 0 {
+        assert_eq!(call(147, 1000, 0, 0), 0); // setresuid(1000, 0, 0)
+        assert_eq!(call(NR_SHMCTL, priv_s1 as usize, SHM_LOCK, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(priv_locker), 0);
+    let unpriv_locker = fork();
+    if unpriv_locker == 0 {
+        let lim = [4096usize, 4096usize];
+        assert_eq!(syscall(261, [0, 8, lim.as_ptr() as usize, 0, 0, 0]), 0);
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_SHMCTL, priv_s2 as usize, SHM_LOCK, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(unpriv_locker), 0);
+    assert_eq!(call(NR_SHMCTL, priv_s1 as usize, IPC_RMID, 0), 0);
+    assert_eq!(call(NR_SHMCTL, priv_s2 as usize, IPC_RMID, 0), 0);
+}
+
+fn check_loop_device() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LoopInfo64 {
+        lo_device: u64,
+        lo_inode: u64,
+        lo_rdevice: u64,
+        lo_offset: u64,
+        lo_sizelimit: u64,
+        lo_number: u32,
+        lo_encrypt_type: u32,
+        lo_encrypt_key_size: u32,
+        lo_flags: u32,
+        lo_file_name: [u8; 64],
+        lo_crypt_name: [u8; 64],
+        lo_encrypt_key: [u8; 32],
+        lo_init: [u64; 2],
+    }
+    impl Default for LoopInfo64 {
+        fn default() -> Self {
+            Self {
+                lo_device: 0,
+                lo_inode: 0,
+                lo_rdevice: 0,
+                lo_offset: 0,
+                lo_sizelimit: 0,
+                lo_number: 0,
+                lo_encrypt_type: 0,
+                lo_encrypt_key_size: 0,
+                lo_flags: 0,
+                lo_file_name: [0; 64],
+                lo_crypt_name: [0; 64],
+                lo_encrypt_key: [0; 32],
+                lo_init: [0; 2],
+            }
+        }
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct LoopConfig {
+        fd: u32,
+        block_size: u32,
+        info: LoopInfo64,
+        reserved: [u64; 8],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LoopInfo {
+        lo_number: i32,
+        lo_device: u32,
+        lo_inode: u64,
+        lo_rdevice: u32,
+        lo_offset: i32,
+        lo_encrypt_type: i32,
+        lo_encrypt_key_size: i32,
+        lo_flags: i32,
+        lo_name: [u8; 64],
+        lo_encrypt_key: [u8; 32],
+        _pad: u32,
+        lo_init: [u64; 2],
+        reserved: [u8; 4],
+        _tail_pad: [u8; 4],
+    }
+    impl Default for LoopInfo {
+        fn default() -> Self {
+            Self {
+                lo_number: 0,
+                lo_device: 0,
+                lo_inode: 0,
+                lo_rdevice: 0,
+                lo_offset: 0,
+                lo_encrypt_type: 0,
+                lo_encrypt_key_size: 0,
+                lo_flags: 0,
+                lo_name: [0; 64],
+                lo_encrypt_key: [0; 32],
+                _pad: 0,
+                lo_init: [0; 2],
+                reserved: [0; 4],
+                _tail_pad: [0; 4],
+            }
+        }
+    }
+    const _: () = assert!(core::mem::size_of::<LoopInfo64>() == 232);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_rdevice) == 16);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_offset) == 24);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_flags) == 52);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo64, lo_file_name) == 56);
+    const _: () = assert!(core::mem::size_of::<LoopConfig>() == 304);
+    const _: () = assert!(core::mem::offset_of!(LoopConfig, info) == 8);
+    const _: () = assert!(core::mem::offset_of!(LoopConfig, reserved) == 240);
+    const _: () = assert!(core::mem::size_of::<LoopInfo>() == 160);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo, lo_rdevice) == 16);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo, lo_offset) == 20);
+    const _: () = assert!(core::mem::offset_of!(LoopInfo, lo_flags) == 32);
+
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_IOCTL: usize = 29;
+    const NR_MKDIRAT: usize = 34;
+    const NR_UNLINKAT: usize = 35;
+    const NR_UMOUNT2: usize = 39;
+    const NR_MOUNT: usize = 40;
+    const NR_FTRUNCATE: usize = 46;
+    const NR_PREAD64: usize = 67;
+    const NR_PWRITE64: usize = 68;
+    const NR_SETRESUID: usize = 147;
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const AT_REMOVEDIR: usize = 0x200;
+    const O_RDONLY: usize = 0;
+    const O_RDWR: usize = 2;
+    const O_CREAT: usize = 0x40;
+    const O_TRUNC: usize = 0x200;
+
+    const LOOP_CTL_ADD: usize = 0x4C80;
+    const LOOP_CTL_REMOVE: usize = 0x4C81;
+    const LOOP_CTL_GET_FREE: usize = 0x4C82;
+    const LOOP_SET_FD: usize = 0x4C00;
+    const LOOP_CLR_FD: usize = 0x4C01;
+    const LOOP_SET_STATUS: usize = 0x4C02;
+    const LOOP_GET_STATUS: usize = 0x4C03;
+    const LOOP_SET_STATUS64: usize = 0x4C04;
+    const LOOP_GET_STATUS64: usize = 0x4C05;
+    const LOOP_CHANGE_FD: usize = 0x4C06;
+    const LOOP_SET_CAPACITY: usize = 0x4C07;
+    const LOOP_SET_DIRECT_IO: usize = 0x4C08;
+    const LOOP_SET_BLOCK_SIZE: usize = 0x4C09;
+    const LOOP_CONFIGURE: usize = 0x4C0A;
+    const LO_FLAGS_READ_ONLY: u32 = 1;
+    const LO_FLAGS_AUTOCLEAR: u32 = 4;
+    const LO_FLAGS_PARTSCAN: u32 = 8;
+    const LO_FLAGS_DIRECT_IO: u32 = 16;
+
+    const BLKROSET: usize = 0x125D;
+    const BLKROGET: usize = 0x125E;
+    const BLKRRPART: usize = 0x125F;
+    const BLKGETSIZE: usize = 0x1260;
+    const BLKFLSBUF: usize = 0x1261;
+    const BLKSSZGET: usize = 0x1268;
+    const BLKBSZGET: usize = 0x8008_1270;
+    const BLKGETSIZE64: usize = 0x8008_1272;
+
+    // 1. /dev/loop-control：GET_FREE、ADD/REMOVE 及负号/高 32 位截断/重复/非法路径名校验
+    let ctl = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/dev/loop-control".as_ptr() as usize,
+            O_RDWR,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(ctl >= 0);
+    let free_nr = call(NR_IOCTL, ctl as usize, LOOP_CTL_GET_FREE, 0);
+    assert_eq!(free_nr, 0);
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, 0), -17); // EEXIST
+    assert_eq!(
+        call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, (-1isize) as usize),
+        -22
+    ); // EINVAL
+    assert_eq!(
+        call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, 1usize << 32),
+        -22
+    ); // 高 32 位非零拒绝
+    assert_eq!(
+        call(NR_IOCTL, ctl as usize, LOOP_CTL_REMOVE, 1usize << 32),
+        -22
+    );
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_ADD, 9), 9);
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_REMOVE, 9), 0);
+    // 非规范路径名（前导零、+ 号）必须返回 ENOENT (-2)
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/dev/loop00".as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ],
+        ),
+        -2
+    );
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/dev/loop+0".as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ],
+        ),
+        -2
+    );
+
+    // 2. 准备 16 KiB 镜像文件
+    let img = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-test.img".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(img >= 0);
+    assert_eq!(call(NR_FTRUNCATE, img as usize, 16384, 0), 0);
+
+    let lfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd >= 0);
+    // 设备正被打开，LOOP_CTL_REMOVE 须返 EBUSY (-16)
+    assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_REMOVE, 0), -16);
+
+    // 未绑定时 LOOP_GET_STATUS64 / LOOP_CLR_FD 返 ENXIO (-6)
+    let mut info64 = LoopInfo64::default();
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        -6
+    );
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_CLR_FD, 0), -6);
+
+    // 3. LOOP_CONFIGURE (304B) 严格校验 reserved[8] 全零与已知 flags
+    let mut bad_cfg = LoopConfig::default();
+    bad_cfg.fd = u32::MAX;
+    bad_cfg.reserved[7] = 1;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+    let mut bad_flag_cfg = LoopConfig::default();
+    bad_flag_cfg.fd = img as u32;
+    bad_flag_cfg.info.lo_flags = 0x80;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_flag_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+    // 未实现的 LO_FLAGS_PARTSCAN / LO_FLAGS_DIRECT_IO 必须拒绝 EINVAL (-22)
+    bad_flag_cfg.info.lo_flags = LO_FLAGS_PARTSCAN;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_flag_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+    bad_flag_cfg.info.lo_flags = LO_FLAGS_DIRECT_IO;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&bad_flag_cfg as *const LoopConfig) as usize
+        ),
+        -22
+    );
+    // lo_offset / lo_sizelimit 超过 i64::MAX 须返回 EOVERFLOW (-75)
+    let mut ovf_cfg = LoopConfig::default();
+    ovf_cfg.fd = img as u32;
+    ovf_cfg.info.lo_offset = (i64::MAX as u64) + 1;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&ovf_cfg as *const LoopConfig) as usize
+        ),
+        -75
+    );
+    // LOOP_SET_FD 高 32 位非零须返回 EBADF (-9)
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_FD,
+            (1usize << 32) | (img as usize)
+        ),
+        -9
+    );
+    // 未绑定时 LOOP_SET_BLOCK_SIZE / LOOP_SET_STATUS64 须优先返 ENXIO (-6)
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_SET_BLOCK_SIZE, 123), -6);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_STATUS64,
+            (&info64 as *const LoopInfo64) as usize
+        ),
+        -6
+    );
+
+    // 合法 LOOP_CONFIGURE：offset=4096, sizelimit=8192, block_size=1024
+    let mut cfg = LoopConfig::default();
+    cfg.fd = img as u32;
+    cfg.block_size = 1024;
+    cfg.info.lo_offset = 4096;
+    cfg.info.lo_sizelimit = 8192;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_CONFIGURE,
+            (&cfg as *const LoopConfig) as usize
+        ),
+        0
+    );
+
+    // 4. BLK* ioctl（含 BLKBSZGET 仅写 4B i32 防踩栈哨兵）
+    let mut size64 = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKGETSIZE64,
+            (&mut size64 as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(size64, 8192);
+    let mut sectors = 0usize;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKGETSIZE,
+            (&mut sectors as *mut usize) as usize
+        ),
+        0
+    );
+    assert_eq!(sectors, 16);
+    let mut ssz = 0i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKSSZGET,
+            (&mut ssz as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ssz, 1024);
+
+    #[repr(C)]
+    struct BszGuarded {
+        bsz: i32,
+        canary: [u8; 4],
+    }
+    let mut bsz_g = BszGuarded {
+        bsz: 0,
+        canary: [0x5a; 4],
+    };
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKBSZGET,
+            (&mut bsz_g.bsz as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(bsz_g.bsz, 4096);
+    assert_eq!(bsz_g.canary, [0x5a; 4]); // 严格 4 字节，不越界踩栈
+
+    let mut ro = -1i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 0);
+    assert_eq!(call(NR_IOCTL, lfd as usize, BLKFLSBUF, 0), 0);
+
+    // 通过 /dev/loop0 写入并从底层文件 offset=4096 读回核验
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [lfd as usize, b"LOOP-IO!".as_ptr() as usize, 8, 0, 0, 0]
+        ),
+        8
+    );
+    let mut back = [0u8; 8];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [img as usize, back.as_mut_ptr() as usize, 8, 4096, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(&back, b"LOOP-IO!");
+
+    // LOOP_GET_STATUS64 / LOOP_GET_STATUS (160B) 与 lo_rdevice == 0
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(info64.lo_rdevice, 0);
+    assert_eq!(info64.lo_offset, 4096);
+    assert_eq!(info64.lo_sizelimit, 8192);
+    assert_eq!(info64.lo_number, 0);
+    let mut info32 = LoopInfo::default();
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS,
+            (&mut info32 as *mut LoopInfo) as usize
+        ),
+        0
+    );
+    assert_eq!(info32.lo_rdevice, 0);
+    assert_eq!(info32.lo_offset, 4096);
+    assert_eq!(info32.lo_number, 0);
+    // LOOP_SET_DIRECT_IO(1) 拒绝 EINVAL，(0) 成功；BLKRRPART 未实现拒绝 EINVAL
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_SET_DIRECT_IO, 1), -22);
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_SET_DIRECT_IO, 0), 0);
+    assert_eq!(call(NR_IOCTL, lfd as usize, BLKRRPART, 0), -22);
+    // block_size=1024 且 sizelimit=1536 时，BLKGETSIZE64 须向下对齐到 1024
+    let mut align_info = info64;
+    align_info.lo_sizelimit = 1536;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_STATUS64,
+            (&align_info as *const LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            BLKGETSIZE64,
+            (&mut size64 as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(size64, 1024);
+    // 旧版 LOOP_SET_STATUS 须清零 sizelimit
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_SET_STATUS,
+            (&info32 as *const LoopInfo) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(info64.lo_sizelimit, 0);
+
+    // 5. 多打开者 LOOP_CLR_FD 置 AUTOCLEAR，最后一个 fd 关闭后自动解绑
+    let lfd2 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd2 >= 0);
+    assert_eq!(call(NR_IOCTL, lfd as usize, LOOP_CLR_FD, 0), 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd2 as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_ne!(info64.lo_flags & LO_FLAGS_AUTOCLEAR, 0);
+    assert_eq!(call(NR_CLOSE, lfd as usize, 0, 0), 0);
+    // lfd2 仍开着，尚未解绑
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd2 as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, lfd2 as usize, 0, 0), 0);
+    // 重开 /dev/loop0，确认已自动解绑（ENXIO）
+    let lfd3 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd3 >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        -6
+    );
+
+    // 6. O_RDONLY 绑定可写 backing 后，允许 BLKROSET(0) 恢复可写并再以 O_RDWR 打开
+    assert_eq!(call(NR_CLOSE, lfd3 as usize, 0, 0), 0);
+    let lfd_ro = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(lfd_ro >= 0);
+    assert_eq!(
+        call(NR_IOCTL, lfd_ro as usize, LOOP_SET_FD, img as usize),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd_ro as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 1);
+    let set_rw = 0i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd_ro as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd_ro as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 0);
+    assert_eq!(call(NR_CLOSE, lfd_ro as usize, 0, 0), 0);
+    let lfd3 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(lfd3 >= 0);
+    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_SET_BLOCK_SIZE, 2048), 0);
+    let set_ro = 1i32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROSET,
+            (&set_ro as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROGET,
+            (&mut ro as *mut i32) as usize
+        ),
+        0
+    );
+    assert_eq!(ro, 1);
+    let mut ro_info = LoopInfo64::default();
+    ro_info.lo_flags = LO_FLAGS_READ_ONLY;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_SET_STATUS64,
+            (&ro_info as *const LoopInfo64) as usize
+        ),
+        0
+    );
+    // LOOP_SET_STATUS64 拒绝 lo_sizelimit > i64::MAX (-75 EOVERFLOW) 与 LO_FLAGS_PARTSCAN (-22)
+    ro_info.lo_flags = LO_FLAGS_READ_ONLY;
+    ro_info.lo_sizelimit = (i64::MAX as u64) + 1;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_SET_STATUS64,
+            (&ro_info as *const LoopInfo64) as usize
+        ),
+        -75
+    );
+    ro_info.lo_sizelimit = 0;
+    ro_info.lo_flags = LO_FLAGS_PARTSCAN;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_SET_STATUS64,
+            (&ro_info as *const LoopInfo64) as usize
+        ),
+        -22
+    );
+    // LOOP_SET_CAPACITY 缓存语义：底层文件扩容后，调用 LOOP_SET_CAPACITY 前 BLKGETSIZE64 不提前变化
+    let mut sz_before = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKGETSIZE64,
+            (&mut sz_before as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(sz_before, 16384);
+    assert_eq!(call(NR_FTRUNCATE, img as usize, 24576, 0), 0);
+    let mut sz_cached = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKGETSIZE64,
+            (&mut sz_cached as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(sz_cached, 16384);
+    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_SET_CAPACITY, 0), 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKGETSIZE64,
+            (&mut sz_cached as *mut u64) as usize
+        ),
+        0
+    );
+    assert_eq!(sz_cached, 24576);
+    // LOOP_CHANGE_FD：仅在只读绑定状态下允许切换为同大小普通文件
+    let img_same = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-same.img".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(img_same >= 0);
+    assert_eq!(call(NR_FTRUNCATE, img_same as usize, 8192, 0), 0);
+    // 大小不同返回 EINVAL (-22)
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img_same as usize),
+        -22
+    );
+    assert_eq!(call(NR_FTRUNCATE, img_same as usize, 24576, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [img_same as usize, b"NEW-BACK".as_ptr() as usize, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img_same as usize),
+        0
+    );
+    let mut swapped = [0u8; 8];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [lfd3 as usize, swapped.as_mut_ptr() as usize, 8, 0, 0, 0]
+        ),
+        8
+    );
+    assert_eq!(&swapped, b"NEW-BACK");
+    // 切换到 O_RDONLY 底层文件后，BLKROSET(0) 须返 EACCES (-13)；切回 O_RDWR 后恢复允许
+    let img_same_ro = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-same.img".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(img_same_ro >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            LOOP_CHANGE_FD,
+            img_same_ro as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        -13
+    );
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img_same as usize),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, img_same_ro as usize, 0, 0), 0);
+    // 切回可写后 LOOP_CHANGE_FD 须返 EINVAL (-22)
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            lfd3 as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(NR_IOCTL, lfd3 as usize, LOOP_CHANGE_FD, img as usize),
+        -22
+    );
+    assert_eq!(call(NR_CLOSE, img_same as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-same.img".as_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(call(NR_IOCTL, lfd3 as usize, LOOP_CLR_FD, 0), 0);
+    assert_eq!(call(NR_CLOSE, lfd3 as usize, 0, 0), 0);
+
+    // 7. 非 loop 块设备：可写 /dev/vda2 BLKROSET(1) 返 EOPNOTSUPP (-95)、BLKRRPART 返 EINVAL (-22)；
+    //    已挂载只读根盘 /dev/vda BLKRRPART 返 EBUSY (-16)、BLKROSET(0) 返 EACCES (-13)
+    let vda2 = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/vda2".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(vda2 >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda2 as usize,
+            BLKROSET,
+            (&set_ro as *const i32) as usize
+        ),
+        -95
+    ); // EOPNOTSUPP
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda2 as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        0
+    );
+    assert_eq!(call(NR_IOCTL, vda2 as usize, BLKRRPART, 0), -22);
+    let vda = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/vda".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(vda >= 0);
+    assert_eq!(call(NR_IOCTL, vda as usize, BLKRRPART, 0), -16); // EBUSY
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda as usize,
+            BLKROSET,
+            (&set_rw as *const i32) as usize
+        ),
+        -13
+    ); // EACCES
+    assert_eq!(call(NR_CLOSE, vda as usize, 0, 0), 0);
+
+    // 8. 非 root 权限校验（先由 root 打开 fd，子进程降权后测试 LOOP_* -> EPERM (-1)、BLKROSET -> EACCES (-13)）
+    let perm_child = fork();
+    if perm_child == 0 {
+        let u_lfd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+        );
+        assert!(u_lfd >= 0);
+        assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+        assert_eq!(call(NR_IOCTL, ctl as usize, LOOP_CTL_GET_FREE, 0), -1);
+        assert_eq!(
+            call(NR_IOCTL, u_lfd as usize, LOOP_SET_FD, img as usize),
+            -1
+        );
+        assert_eq!(
+            call(
+                NR_IOCTL,
+                u_lfd as usize,
+                BLKROSET,
+                (&set_ro as *const i32) as usize
+            ),
+            -13
+        );
+        exit(0);
+    }
+    assert_eq!(wait(perm_child), 0);
+
+    // 9. 用户态 mount(2) + close(lfd) + umount2(2) 端到端 LO_FLAGS_AUTOCLEAR 回归
+    //    仅拷贝 /dev/vda2 的 BPB + FAT1/FAT2 首页（3 页 12 KiB）到稀疏 tmpfs 文件，即可构成合法 vfat 镜像。
+    let mut vda2_bytes = 0u64;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            vda2 as usize,
+            BLKGETSIZE64,
+            (&mut vda2_bytes as *mut u64) as usize
+        ),
+        0
+    );
+    let fat_img = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/loop-vfat.img".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(fat_img >= 0);
+    assert_eq!(
+        call(NR_FTRUNCATE, fat_img as usize, vda2_bytes as usize, 0),
+        0
+    );
+    let mut page = [0u8; 4096];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [vda2 as usize, page.as_mut_ptr() as usize, 4096, 0, 0, 0]
+        ),
+        4096
+    );
+    let rsvd = u16::from_le_bytes([page[14], page[15]]) as usize;
+    let fatsz = u32::from_le_bytes([page[36], page[37], page[38], page[39]]) as usize;
+    assert_eq!(
+        syscall(
+            NR_PWRITE64,
+            [fat_img as usize, page.as_ptr() as usize, 4096, 0, 0, 0]
+        ),
+        4096
+    );
+    for fat_off in [rsvd * 512, (rsvd + fatsz) * 512] {
+        assert_eq!(
+            syscall(
+                NR_PREAD64,
+                [
+                    vda2 as usize,
+                    page.as_mut_ptr() as usize,
+                    4096,
+                    fat_off,
+                    0,
+                    0
+                ]
+            ),
+            4096
+        );
+        assert_eq!(
+            syscall(
+                NR_PWRITE64,
+                [
+                    fat_img as usize,
+                    page.as_ptr() as usize,
+                    4096,
+                    fat_off,
+                    0,
+                    0
+                ]
+            ),
+            4096
+        );
+    }
+    assert_eq!(call(NR_CLOSE, vda2 as usize, 0, 0), 0);
+
+    let mnt_lfd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDWR, 0, 0, 0],
+    );
+    assert!(mnt_lfd >= 0);
+    let mut auto_cfg = LoopConfig::default();
+    auto_cfg.fd = fat_img as u32;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            LOOP_CONFIGURE,
+            (&auto_cfg as *const LoopConfig) as usize
+        ),
+        0
+    );
+    assert_eq!(
+        call(
+            NR_MKDIRAT,
+            AT_FDCWD,
+            c"/tmp/loop-mnt".as_ptr() as usize,
+            0o755
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_MOUNT,
+            [
+                c"/dev/loop0".as_ptr() as usize,
+                c"/tmp/loop-mnt".as_ptr() as usize,
+                c"vfat".as_ptr() as usize,
+                0,
+                0,
+                0,
+            ]
+        ),
+        0
+    );
+    // 已挂载时改 offset / BLKROSET(1) / BLKRRPART 均须返回 EBUSY (-16)
+    let mut busy_info = LoopInfo64::default();
+    busy_info.lo_offset = 512;
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            LOOP_SET_STATUS64,
+            (&busy_info as *const LoopInfo64) as usize
+        ),
+        -16
+    );
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            BLKROSET,
+            (&set_ro as *const i32) as usize
+        ),
+        -16
+    );
+    assert_eq!(call(NR_IOCTL, mnt_lfd as usize, BLKRRPART, 0), -16);
+    // 对齐 Linux `loop_clr_fd`：已挂载时 LOOP_CLR_FD 置 LO_FLAGS_AUTOCLEAR 并返 0，待卸载后自动解绑
+    assert_eq!(call(NR_IOCTL, mnt_lfd as usize, LOOP_CLR_FD, 0), 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            mnt_lfd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        0
+    );
+    assert_ne!(info64.lo_flags & LO_FLAGS_AUTOCLEAR, 0);
+    // 先关闭 loop fd（挂载期间不得解绑），再 umount2 触发自动解绑
+    assert_eq!(call(NR_CLOSE, mnt_lfd as usize, 0, 0), 0);
+    assert_eq!(
+        call(NR_UMOUNT2, c"/tmp/loop-mnt".as_ptr() as usize, 0, 0),
+        0
+    );
+    let check_fd = syscall(
+        NR_OPENAT,
+        [AT_FDCWD, c"/dev/loop0".as_ptr() as usize, O_RDONLY, 0, 0, 0],
+    );
+    assert!(check_fd >= 0);
+    assert_eq!(
+        call(
+            NR_IOCTL,
+            check_fd as usize,
+            LOOP_GET_STATUS64,
+            (&mut info64 as *mut LoopInfo64) as usize
+        ),
+        -6
+    ); // ENXIO：umount2 后已自动解绑
+    assert_eq!(call(NR_CLOSE, check_fd as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-mnt".as_ptr() as usize,
+            AT_REMOVEDIR
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, fat_img as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-vfat.img".as_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, img as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, ctl as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/loop-test.img".as_ptr() as usize,
+            0
+        ),
+        0
+    );
+}
+
+fn check_procfs_unify() {
+    const AT_FDCWD: usize = (-100isize) as usize;
+    const O_RDONLY: usize = 0;
+    const O_WRONLY: usize = 1;
+    const O_RDWR: usize = 2;
+    const O_CREAT: usize = 0x40;
+    const O_TRUNC: usize = 0x200;
+    const O_NONBLOCK: usize = 0x800;
+    const O_DIRECTORY: usize = 0x10000;
+    const O_NOFOLLOW: usize = 0x20000;
+    const O_PATH: usize = 0x200000;
+    const NR_FCNTL: usize = 25;
+    const NR_STATFS: usize = 43;
+    const NR_TRUNCATE: usize = 45;
+    const NR_FACCESSAT: usize = 48;
+    const NR_CHDIR: usize = 49;
+    const NR_FCHMODAT: usize = 53;
+    const NR_OPENAT: usize = 56;
+    const NR_CLOSE: usize = 57;
+    const NR_PIPE2: usize = 59;
+    const NR_GETDENTS64: usize = 61;
+    const NR_LSEEK: usize = 62;
+    const NR_PREAD64: usize = 67;
+    const NR_READLINKAT: usize = 78;
+    const NR_NEWFSTATAT: usize = 79;
+    const NR_FSTAT: usize = 80;
+    const NR_UNLINKAT: usize = 35;
+    const NR_SYMLINKAT: usize = 36;
+    const NR_EVENTFD2: usize = 19;
+    const NR_SETRESUID: usize = 147;
+    const NR_PRCTL: usize = 167;
+    const NR_BRK: usize = 214;
+    const NR_MMAP: usize = 222;
+    const NR_MUNMAP: usize = 215;
+
+    let read_small = |path: &core::ffi::CStr, buf: &mut [u8]| -> usize {
+        let fd = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, path.as_ptr() as usize, O_RDONLY, 0, 0, 0],
+        );
+        assert!(fd >= 0);
+        let n = read(fd as usize, buf);
+        assert!(n > 0);
+        assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+        n as usize
+    };
+
+    // 1. /proc/sys/* 只读内核常量及写拒绝 EROFS (-30)
+    let mut small = [0u8; 64];
+    let n = read_small(c"/proc/sys/kernel/tainted", &mut small);
+    assert_eq!(&small[..n], b"0\n");
+    let n = read_small(c"/proc/sys/kernel/shmmax", &mut small);
+    assert_eq!(&small[..n], b"67108864\n");
+    let n = read_small(c"/proc/sys/kernel/shmall", &mut small);
+    assert_eq!(&small[..n], b"16384\n");
+    let n = read_small(c"/proc/sys/kernel/shmmni", &mut small);
+    assert_eq!(&small[..n], b"4096\n");
+    let n = read_small(c"/proc/sys/fs/pipe-max-size", &mut small);
+    assert_eq!(&small[..n], b"1048576\n");
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/sys/kernel/tainted".as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -30
+    ); // EROFS
+
+    // /proc/self 为原生符号链接，readlinkat 返回当前 TGID 字符串
+    let mut self_link = [0u8; 16];
+    let self_ln = syscall(
+        NR_READLINKAT,
+        [
+            AT_FDCWD,
+            c"/proc/self".as_ptr() as usize,
+            self_link.as_mut_ptr() as usize,
+            self_link.len(),
+            0,
+            0,
+        ],
+    );
+    assert!(self_ln > 0);
+    let my_pid = call(172, 0, 0, 0) as usize; // getpid
+    let mut pid_str = [0u8; 16];
+    let pid_len = {
+        let mut tmp = [0u8; 16];
+        let mut len = 0usize;
+        let mut x = my_pid;
+        while x > 0 {
+            tmp[len] = b'0' + (x % 10) as u8;
+            x /= 10;
+            len += 1;
+        }
+        tmp[..len].reverse();
+        pid_str[..len].copy_from_slice(&tmp[..len]);
+        len
+    };
+    assert_eq!(&self_link[..self_ln as usize], &pid_str[..pid_len]);
+
+    // 2. /proc/self/maps：实时反映 mmap/munmap、非页对齐 brk 的 [heap] 与文件映射元数据
+    let cur_brk = call(NR_BRK, 0, 0, 0);
+    assert!(cur_brk > 0);
+    let new_brk = call(NR_BRK, (cur_brk as usize) + 128, 0, 0);
+    assert!(new_brk >= cur_brk + 128);
+    let mapped = syscall(NR_MMAP, [0, 4096, 3, 0x22, (-1isize) as usize, 0]);
+    assert!(mapped > 0);
+    let maps_fd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(maps_fd >= 0);
+    let mut maps_buf = [0u8; 4096];
+    let mut maps_len = 0usize;
+    loop {
+        let got = read(maps_fd as usize, &mut maps_buf[maps_len..]);
+        assert!(got >= 0);
+        if got == 0 {
+            break;
+        }
+        maps_len += got as usize;
+        if maps_len == maps_buf.len() {
+            break;
+        }
+    }
+    let maps_text = core::str::from_utf8(&maps_buf[..maps_len]).unwrap();
+    assert!(maps_text.contains("[stack]"));
+    assert!(maps_text.contains("[heap]"));
+    assert!(maps_text.contains("r-xp"));
+    // 校验新 mmap 页出现在 maps 中
+    let mut hex = [0u8; 12];
+    let mut v = mapped as usize;
+    for i in (0..12).rev() {
+        let nib = (v & 0xf) as u8;
+        hex[i] = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + nib - 10
+        };
+        v >>= 4;
+    }
+    let hex_str = core::str::from_utf8(&hex).unwrap();
+    assert!(maps_text.contains(hex_str));
+    // pread64 与 lseek 回读一致
+    let mut head = [0u8; 16];
+    assert_eq!(
+        syscall(
+            NR_PREAD64,
+            [maps_fd as usize, head.as_mut_ptr() as usize, 16, 0, 0, 0]
+        ),
+        16
+    );
+    assert_eq!(&head, &maps_buf[..16]);
+    // lseek(SEEK_END) 具备活跃 proc 视图，不返回 -ENOENT
+    assert_eq!(call(NR_LSEEK, maps_fd as usize, 0, 2), 0);
+    assert_eq!(call(NR_LSEEK, maps_fd as usize, 0, 0), 0);
+    assert_eq!(call(NR_MUNMAP, mapped as usize, 4096, 0), 0);
+    // munmap 后再次读取应不再包含该地址
+    let mut maps_len2 = 0usize;
+    loop {
+        let got = read(maps_fd as usize, &mut maps_buf[maps_len2..]);
+        assert!(got >= 0);
+        if got == 0 {
+            break;
+        }
+        maps_len2 += got as usize;
+        if maps_len2 == maps_buf.len() {
+            break;
+        }
+    }
+    let maps_text2 = core::str::from_utf8(&maps_buf[..maps_len2]).unwrap();
+    assert!(!maps_text2.contains(hex_str));
+    assert_eq!(call(NR_CLOSE, maps_fd as usize, 0, 0), 0);
+    // 2 页 MAP_SHARED | MAP_ANONYMOUS 在 /proc/self/maps 中应合并为单行（8192 字节）
+    let sh_mapped = syscall(NR_MMAP, [0, 8192, 3, 0x21, (-1isize) as usize, 0]);
+    assert!(sh_mapped > 0);
+    let sh_mfd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(sh_mfd >= 0);
+    let mut sh_mlen = 0usize;
+    loop {
+        let got = read(sh_mfd as usize, &mut maps_buf[sh_mlen..]);
+        assert!(got >= 0);
+        if got == 0 {
+            break;
+        }
+        sh_mlen += got as usize;
+        if sh_mlen == maps_buf.len() {
+            break;
+        }
+    }
+    let sh_mtext = core::str::from_utf8(&maps_buf[..sh_mlen]).unwrap();
+    let fmt_hex12 = |mut val: usize, out: &mut [u8; 12]| {
+        for i in (0..12).rev() {
+            let nib = (val & 0xf) as u8;
+            out[i] = if nib < 10 {
+                b'0' + nib
+            } else {
+                b'a' + nib - 10
+            };
+            val >>= 4;
+        }
+    };
+    let mut sh_range = [0u8; 25];
+    let mut h1 = [0u8; 12];
+    let mut h2 = [0u8; 12];
+    fmt_hex12(sh_mapped as usize, &mut h1);
+    fmt_hex12(sh_mapped as usize + 8192, &mut h2);
+    sh_range[..12].copy_from_slice(&h1);
+    sh_range[12] = b'-';
+    sh_range[13..25].copy_from_slice(&h2);
+    assert!(sh_mtext.contains(core::str::from_utf8(&sh_range).unwrap()));
+    assert_eq!(call(NR_CLOSE, sh_mfd as usize, 0, 0), 0);
+    assert_eq!(call(NR_MUNMAP, sh_mapped as usize, 8192, 0), 0);
+    // 父进程打开 /proc/self/maps 后 fork，子进程读继承 fd 仍应读到父进程 maps（绑定打开时的 TGID）
+    let inherited_maps = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(inherited_maps >= 0);
+    let maps_child = fork();
+    if maps_child == 0 {
+        let child_only = syscall(NR_MMAP, [0, 4096, 3, 0x22, (-1isize) as usize, 0]);
+        assert!(child_only > 0);
+        let mut c_hex = [0u8; 12];
+        fmt_hex12(child_only as usize, &mut c_hex);
+        let c_hex_str = core::str::from_utf8(&c_hex).unwrap();
+        let mut c_len = 0usize;
+        loop {
+            let got = read(inherited_maps as usize, &mut maps_buf[c_len..]);
+            assert!(got >= 0);
+            if got == 0 {
+                break;
+            }
+            c_len += got as usize;
+            if c_len == maps_buf.len() {
+                break;
+            }
+        }
+        let c_text = core::str::from_utf8(&maps_buf[..c_len]).unwrap();
+        assert!(!c_text.contains(c_hex_str));
+        assert_eq!(call(NR_MUNMAP, child_only as usize, 4096, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(maps_child), 0);
+    assert_eq!(call(NR_CLOSE, inherited_maps as usize, 0, 0), 0);
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/01/maps".as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -2
+    );
+
+    // 3. /proc/self/fd：真实 VFS 目录 getdents64 (DT_LNK) + readlinkat（文件/管道/eventfd）+ 符号链接打开
+    let f = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(f >= 0);
+    assert_eq!(write(f as usize, b"PROC-FD-OK"), 10);
+    let mut p = [0i32; 2];
+    assert_eq!(call(NR_PIPE2, p.as_mut_ptr() as usize, 0, 0), 0);
+    let efd = call(NR_EVENTFD2, 0, 0, 0);
+    assert!(efd >= 0);
+
+    let fd_dir = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/fd".as_ptr() as usize,
+            O_RDONLY | O_DIRECTORY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(fd_dir >= 0);
+    let mut dent_buf = [0u8; 2048];
+    let n_dents = call(
+        NR_GETDENTS64,
+        fd_dir as usize,
+        dent_buf.as_mut_ptr() as usize,
+        dent_buf.len(),
+    );
+    assert!(n_dents > 0);
+    // 确认普通文件 fd、管道读端与 eventfd 均以 DT_LNK (10) 出现
+    let mut found_f = false;
+    let mut found_p = false;
+    let mut found_e = false;
+    let mut pos = 0usize;
+    while pos < n_dents as usize {
+        let reclen = u16::from_le_bytes([dent_buf[pos + 16], dent_buf[pos + 17]]) as usize;
+        let dtype = dent_buf[pos + 18];
+        let name_bytes = &dent_buf[pos + 19..pos + reclen];
+        let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(0);
+        let name = core::str::from_utf8(&name_bytes[..nul]).unwrap_or("");
+        if let Ok(num) = name.parse::<isize>() {
+            assert_eq!(dtype, 10); // DT_LNK
+            if num == f {
+                found_f = true;
+            }
+            if num == p[0] as isize {
+                found_p = true;
+            }
+            if num == efd {
+                found_e = true;
+            }
+        }
+        pos += reclen;
+    }
+    assert!(found_f && found_p && found_e);
+
+    // 借助 fd_dir 相对路径 readlinkat 校验三类 fd 目标
+    let format_fd_cstr = |num: usize, out: &mut [u8; 16]| -> usize {
+        let mut tmp = [0u8; 16];
+        let mut len = 0usize;
+        let mut x = num;
+        if x == 0 {
+            tmp[0] = b'0';
+            len = 1;
+        } else {
+            while x > 0 {
+                tmp[len] = b'0' + (x % 10) as u8;
+                x /= 10;
+                len += 1;
+            }
+            tmp[..len].reverse();
+        }
+        out[..len].copy_from_slice(&tmp[..len]);
+        out[len] = 0;
+        len
+    };
+    let mut name_buf = [0u8; 16];
+    let mut link_buf = [0u8; 128];
+
+    format_fd_cstr(f as usize, &mut name_buf);
+    let ln = syscall(
+        NR_READLINKAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            link_buf.as_mut_ptr() as usize,
+            link_buf.len(),
+            0,
+            0,
+        ],
+    );
+    assert!(ln > 0);
+    assert_eq!(&link_buf[..ln as usize], b"/tmp/proc-fd-test");
+    // 通过 /proc/self/fd/<f> 跟随符号链接打开并读回数据
+    let reopened = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(reopened >= 0);
+    let mut back = [0u8; 10];
+    assert_eq!(read(reopened as usize, &mut back), 10);
+    assert_eq!(&back, b"PROC-FD-OK");
+    assert_eq!(call(NR_CLOSE, reopened as usize, 0, 0), 0);
+    // 文件映射在 /proc/self/maps 中必须带出后端路径与非零 inode
+    let fmapped = syscall(NR_MMAP, [0, 4096, 3, 1, f as usize, 0]);
+    assert!(fmapped > 0);
+    // SAFETY: fmapped 为有效的 4096 字节可读写共享映射页，先写入脏字节验证 O_TRUNC 失效。
+    unsafe {
+        *(fmapped as *mut u8) = b'Z';
+    }
+    let mfd_file = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(mfd_file >= 0);
+    let mut fmaps_len = 0usize;
+    loop {
+        let got = read(mfd_file as usize, &mut maps_buf[fmaps_len..]);
+        assert!(got >= 0);
+        if got == 0 {
+            break;
+        }
+        fmaps_len += got as usize;
+        if fmaps_len == maps_buf.len() {
+            break;
+        }
+    }
+    let fmaps_text = core::str::from_utf8(&maps_buf[..fmaps_len]).unwrap();
+    assert!(fmaps_text.contains(" /tmp/proc-fd-test"));
+    assert_eq!(call(NR_CLOSE, mfd_file as usize, 0, 0), 0);
+    // openat(O_TRUNC) 截断已 mmap 的文件后，旧脏页与越界字节必须失效归零、不残留旧内容
+    let trunc_fd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            O_WRONLY | O_TRUNC,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(trunc_fd >= 0);
+    assert_eq!(write(trunc_fd as usize, b"AB"), 2);
+    assert_eq!(call(NR_CLOSE, trunc_fd as usize, 0, 0), 0);
+    // SAFETY: 文件已重新写入 2 字节，映射页首 3 字节应为 "AB\0"，不含旧脏字节 'Z' 或旧内容 'O'。
+    let tail_bytes = unsafe { core::slice::from_raw_parts(fmapped as *const u8, 3) };
+    assert_eq!(tail_bytes, b"AB\0");
+    assert_eq!(call(NR_MUNMAP, fmapped as usize, 4096, 0), 0);
+    assert_eq!(call(NR_LSEEK, f as usize, 0, 0), 0);
+    assert_eq!(write(f as usize, b"PROC-FD-OK"), 10);
+    // 尾随斜杠访问指向普通文件的 /proc/self/fd/<f>/ 返回 -ENOTDIR (-20)
+    let mut slash_name = [0u8; 20];
+    let slen = format_fd_cstr(f as usize, &mut name_buf);
+    slash_name[..slen].copy_from_slice(&name_buf[..slen]);
+    slash_name[slen] = b'/';
+    slash_name[slen + 1] = 0;
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                fd_dir as usize,
+                slash_name.as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -20
+    );
+    // O_PATH | O_NOFOLLOW 打开普通符号链接，再通过 /proc/self/fd/<sfd> 普通打开返回 -ELOOP (-40)
+    let _ = call(
+        NR_UNLINKAT,
+        AT_FDCWD,
+        c"/tmp/proc-fd-sym".as_ptr() as usize,
+        0,
+    );
+    assert_eq!(
+        call(
+            NR_SYMLINKAT,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            AT_FDCWD,
+            c"/tmp/proc-fd-sym".as_ptr() as usize,
+        ),
+        0
+    );
+    let real_sym_fd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/proc-fd-sym".as_ptr() as usize,
+            O_PATH | O_NOFOLLOW,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(real_sym_fd >= 0);
+    let mut sym_name = [0u8; 16];
+    format_fd_cstr(real_sym_fd as usize, &mut sym_name);
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                fd_dir as usize,
+                sym_name.as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -40
+    );
+    assert_eq!(call(NR_CLOSE, real_sym_fd as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/proc-fd-sym".as_ptr() as usize,
+            0
+        ),
+        0
+    );
+    // 删除原路径并在同路径创建替换文件后，通过 /proc/self/fd/<f> 仍打开原未链接 inode
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            0
+        ),
+        0
+    );
+    let repl = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            O_RDWR | O_CREAT | O_TRUNC,
+            0o600,
+            0,
+            0,
+        ],
+    );
+    assert!(repl >= 0);
+    assert_eq!(write(repl as usize, b"REPLACED!!"), 10);
+    assert_eq!(call(NR_CLOSE, repl as usize, 0, 0), 0);
+    let unlinked_open = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(unlinked_open >= 0);
+    let mut orig_back = [0u8; 10];
+    assert_eq!(read(unlinked_open as usize, &mut orig_back), 10);
+    assert_eq!(&orig_back, b"PROC-FD-OK");
+    // 已 unlink 的文件映射在 /proc/self/maps 中应标注 " (deleted)"
+    let del_mapped = syscall(NR_MMAP, [0, 4096, 1, 2, unlinked_open as usize, 0]);
+    assert!(del_mapped > 0);
+    let del_mfd = syscall(
+        NR_OPENAT,
+        [
+            AT_FDCWD,
+            c"/proc/self/maps".as_ptr() as usize,
+            O_RDONLY,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(del_mfd >= 0);
+    let mut del_mlen = 0usize;
+    loop {
+        let got = read(del_mfd as usize, &mut maps_buf[del_mlen..]);
+        assert!(got >= 0);
+        if got == 0 {
+            break;
+        }
+        del_mlen += got as usize;
+        if del_mlen == maps_buf.len() {
+            break;
+        }
+    }
+    let del_mtext = core::str::from_utf8(&maps_buf[..del_mlen]).unwrap();
+    assert!(del_mtext.contains(" /tmp/proc-fd-test (deleted)"));
+    assert_eq!(call(NR_CLOSE, del_mfd as usize, 0, 0), 0);
+    assert_eq!(call(NR_MUNMAP, del_mapped as usize, 4096, 0), 0);
+    assert_eq!(call(NR_CLOSE, unlinked_open as usize, 0, 0), 0);
+    // O_PATH | O_NOFOLLOW 打开符号链接本身，再空路径 readlinkat
+    let sym_fd = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_PATH | O_NOFOLLOW,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(sym_fd >= 0);
+    let ln_empty = syscall(
+        NR_READLINKAT,
+        [
+            sym_fd as usize,
+            c"".as_ptr() as usize,
+            link_buf.as_mut_ptr() as usize,
+            link_buf.len(),
+            0,
+            0,
+        ],
+    );
+    assert_eq!(ln_empty, ln);
+    assert_eq!(&link_buf[..ln_empty as usize], b"/tmp/proc-fd-test");
+    assert_eq!(call(NR_CLOSE, sym_fd as usize, 0, 0), 0);
+
+    format_fd_cstr(p[0] as usize, &mut name_buf);
+    let ln_p = syscall(
+        NR_READLINKAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            link_buf.as_mut_ptr() as usize,
+            link_buf.len(),
+            0,
+            0,
+        ],
+    );
+    assert!(ln_p > 0);
+    assert!(
+        core::str::from_utf8(&link_buf[..ln_p as usize])
+            .unwrap()
+            .starts_with("pipe:[")
+    );
+    // 跟随指向管道读端的 /proc/self/fd/<p[0]> 魔法链接：O_RDONLY 成功并读出管道数据，O_WRONLY 返 EACCES
+    assert_eq!(
+        syscall(
+            NR_OPENAT,
+            [
+                fd_dir as usize,
+                name_buf.as_ptr() as usize,
+                O_WRONLY,
+                0,
+                0,
+                0
+            ]
+        ),
+        -13
+    );
+    let pipe_via_proc = syscall(
+        NR_OPENAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            O_RDONLY | O_NONBLOCK,
+            0,
+            0,
+            0,
+        ],
+    );
+    assert!(pipe_via_proc >= 0);
+    // 独立 flags：空管 O_NONBLOCK 读返 -EAGAIN (-11)，且不污染原 p[0] 的 flags
+    let mut pbuf = [0u8; 4];
+    assert_eq!(read(pipe_via_proc as usize, &mut pbuf), -11);
+    assert_eq!(call(NR_FCNTL, p[0] as usize, 3, 0) & O_NONBLOCK as isize, 0);
+    assert_eq!(call(NR_FCNTL, pipe_via_proc as usize, 4, 0), 0);
+    assert_eq!(write(p[1] as usize, b"PIPE"), 4);
+    assert_eq!(read(pipe_via_proc as usize, &mut pbuf), 4);
+    assert_eq!(&pbuf, b"PIPE");
+    assert_eq!(call(NR_CLOSE, pipe_via_proc as usize, 0, 0), 0);
+    // 关闭重开的管道读端后，原 p[0] 仍保持读端存活
+    assert_eq!(write(p[1] as usize, b"OK"), 2);
+    assert_eq!(read(p[0] as usize, &mut pbuf[..2]), 2);
+    assert_eq!(&pbuf[..2], b"OK");
+    // O_PATH 打开非 VFS fd 仅得路径句柄，read/write/F_SETFL 均返 -EBADF (-9)
+    let pipe_opath = syscall(
+        NR_OPENAT,
+        [fd_dir as usize, name_buf.as_ptr() as usize, O_PATH, 0, 0, 0],
+    );
+    assert!(pipe_opath >= 0);
+    assert_eq!(read(pipe_opath as usize, &mut pbuf), -9);
+    assert_eq!(write(pipe_opath as usize, b"x"), -9);
+    assert_eq!(call(NR_FCNTL, pipe_opath as usize, 4, O_NONBLOCK), -9);
+    // faccessat 对 O_PATH 管道句柄与 openat 一致：R_OK 成功、W_OK 返 -EACCES (-13)
+    let mut opath_name = [0u8; 16];
+    format_fd_cstr(pipe_opath as usize, &mut opath_name);
+    assert_eq!(
+        syscall(
+            NR_FACCESSAT,
+            [fd_dir as usize, opath_name.as_ptr() as usize, 4, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        syscall(
+            NR_FACCESSAT,
+            [fd_dir as usize, opath_name.as_ptr() as usize, 2, 0, 0, 0]
+        ),
+        -13
+    );
+    assert_eq!(call(NR_CLOSE, pipe_opath as usize, 0, 0), 0);
+    // chdir("/proc/self/fd/<pipe>") 返回 -ENOTDIR (-20)，statfs 成功，truncate 返 -EINVAL (-22)
+    let mut pipe_abs = [0u8; 32];
+    let prefix = b"/proc/self/fd/";
+    pipe_abs[..prefix.len()].copy_from_slice(prefix);
+    let plen = format_fd_cstr(p[0] as usize, &mut name_buf);
+    pipe_abs[prefix.len()..prefix.len() + plen].copy_from_slice(&name_buf[..plen]);
+    pipe_abs[prefix.len() + plen] = 0;
+    assert_eq!(call(NR_CHDIR, pipe_abs.as_ptr() as usize, 0, 0), -20);
+    let mut sfs_buf = [0u8; 120];
+    assert_eq!(
+        call(
+            NR_STATFS,
+            pipe_abs.as_ptr() as usize,
+            sfs_buf.as_mut_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(call(NR_TRUNCATE, pipe_abs.as_ptr() as usize, 0, 0), -22);
+    assert_eq!(
+        call(NR_FCHMODAT, AT_FDCWD, pipe_abs.as_ptr() as usize, 0o600),
+        -22
+    );
+
+    format_fd_cstr(efd as usize, &mut name_buf);
+    let ln_e = syscall(
+        NR_READLINKAT,
+        [
+            fd_dir as usize,
+            name_buf.as_ptr() as usize,
+            link_buf.as_mut_ptr() as usize,
+            link_buf.len(),
+            0,
+            0,
+        ],
+    );
+    assert!(ln_e > 0);
+    assert_eq!(&link_buf[..ln_e as usize], b"anon_inode:[eventfd]");
+    // 对齐 Linux anon_inode：eventfd 经 /proc/self/fd/<efd> 非 O_PATH 重开一律返 -EACCES (-13)，仅 O_PATH 成功
+    for fl in [O_RDONLY, O_WRONLY, O_RDWR] {
+        assert_eq!(
+            syscall(
+                NR_OPENAT,
+                [fd_dir as usize, name_buf.as_ptr() as usize, fl, 0, 0, 0]
+            ),
+            -13
+        );
+    }
+    let efd_opath = syscall(
+        NR_OPENAT,
+        [fd_dir as usize, name_buf.as_ptr() as usize, O_PATH, 0, 0, 0],
+    );
+    assert!(efd_opath >= 0);
+    let one = 1u64.to_le_bytes();
+    let mut ebuf = [0u8; 8];
+    assert_eq!(write(efd_opath as usize, &one), -9);
+    assert_eq!(read(efd_opath as usize, &mut ebuf), -9);
+    assert_eq!(call(NR_FCNTL, efd_opath as usize, 4, O_NONBLOCK), -9);
+    let mut efd_st = [0u8; 128];
+    assert_eq!(
+        call(
+            NR_FSTAT,
+            efd_opath as usize,
+            efd_st.as_mut_ptr() as usize,
+            0
+        ),
+        0
+    );
+    assert_eq!(call(NR_CLOSE, efd_opath as usize, 0, 0), 0);
+
+    // 非规范 fd 名称（前导零、+ 号）返回 ENOENT (-2)
+    assert_eq!(
+        syscall(
+            NR_READLINKAT,
+            [
+                fd_dir as usize,
+                c"00".as_ptr() as usize,
+                link_buf.as_mut_ptr() as usize,
+                link_buf.len(),
+                0,
+                0
+            ]
+        ),
+        -2
+    );
+    assert_eq!(
+        syscall(
+            NR_READLINKAT,
+            [
+                fd_dir as usize,
+                c"+0".as_ptr() as usize,
+                link_buf.as_mut_ptr() as usize,
+                link_buf.len(),
+                0,
+                0
+            ]
+        ),
+        -2
+    );
+
+    // 4. 跨进程 ptrace-read / dumpable 权限复用检查
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(NR_SETRESUID, 1000, 1000, 1000), 0);
+        // 即使 dumpable=0，进程仍可读自身 /proc/self/maps 与 /proc/self/fd
+        assert_eq!(call(NR_PRCTL, 4, 0, 0), 0); // PR_SET_DUMPABLE = 0
+        let self_m = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/maps".as_ptr() as usize,
+                O_RDONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(self_m >= 0);
+        assert_eq!(call(NR_CLOSE, self_m as usize, 0, 0), 0);
+        let self_fd = syscall(
+            NR_OPENAT,
+            [
+                AT_FDCWD,
+                c"/proc/self/fd".as_ptr() as usize,
+                O_RDONLY | O_DIRECTORY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(self_fd >= 0);
+        assert_eq!(call(NR_CLOSE, self_fd as usize, 0, 0), 0);
+        // 非 root 对 /proc/1/maps 的 stat、F_OK、O_PATH 均应成功（0444 / size=0），仅非 O_PATH open 返 EACCES (-13)
+        let mut st_maps = [0u8; 128];
+        assert_eq!(
+            syscall(
+                NR_NEWFSTATAT,
+                [
+                    AT_FDCWD,
+                    c"/proc/1/maps".as_ptr() as usize,
+                    st_maps.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            syscall(
+                NR_FACCESSAT,
+                [AT_FDCWD, c"/proc/1/maps".as_ptr() as usize, 0, 0, 0, 0]
+            ),
+            0
+        );
+        let maps1_opath = syscall(
+            NR_OPENAT,
+            [AT_FDCWD, c"/proc/1/maps".as_ptr() as usize, O_PATH, 0, 0, 0],
+        );
+        assert!(maps1_opath >= 0);
+        assert_eq!(call(NR_CLOSE, maps1_opath as usize, 0, 0), 0);
+        // 不可读取 root(PID 1) 的 /proc/1/maps、/proc/1/fd 及 /proc/1/fd/0 -> EACCES (-13)
+        assert_eq!(
+            syscall(
+                NR_OPENAT,
+                [
+                    AT_FDCWD,
+                    c"/proc/1/maps".as_ptr() as usize,
+                    O_RDONLY,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            -13
+        );
+        assert_eq!(
+            syscall(
+                NR_OPENAT,
+                [
+                    AT_FDCWD,
+                    c"/proc/1/fd".as_ptr() as usize,
+                    O_RDONLY | O_DIRECTORY,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            -13
+        );
+        assert_eq!(
+            syscall(
+                NR_READLINKAT,
+                [
+                    AT_FDCWD,
+                    c"/proc/1/fd/0".as_ptr() as usize,
+                    link_buf.as_mut_ptr() as usize,
+                    link_buf.len(),
+                    0,
+                    0
+                ]
+            ),
+            -13
+        );
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+
+    assert_eq!(call(NR_CLOSE, fd_dir as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, efd as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, p[0] as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, p[1] as usize, 0, 0), 0);
+    assert_eq!(call(NR_CLOSE, f as usize, 0, 0), 0);
+    assert_eq!(
+        call(
+            NR_UNLINKAT,
+            AT_FDCWD,
+            c"/tmp/proc-fd-test".as_ptr() as usize,
+            0
+        ),
+        0
+    );
 }

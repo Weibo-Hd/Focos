@@ -62,10 +62,16 @@ fn elf_page_flags(elf: &Headers, page: u64, flags: Flags) -> Result<Flags> {
     Ok(page_flags)
 }
 
+static NEXT_SHARED_ANON_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_shared_anon_id() -> u64 {
+    NEXT_SHARED_ANON_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 enum PageFrame {
     Private(RefCell<Rc<FrameTracker>>),
-    SharedAnon(Rc<FrameTracker>),
+    SharedAnon(Rc<FrameTracker>, u64),
     Shared {
         page: Rc<FilePage>,
         may_write: bool,
@@ -84,7 +90,7 @@ impl PageFrame {
     fn ppn(&self) -> PhysPageNum {
         match self {
             Self::Private(f) => f.borrow().ppn,
-            Self::SharedAnon(f) => f.ppn,
+            Self::SharedAnon(f, _) => f.ppn,
             Self::Shared { page, .. } => page.frame.ppn,
             Self::FilePrivate { page, copy } => {
                 copy.borrow().as_ref().map_or(page.frame.ppn, |f| f.ppn)
@@ -93,14 +99,14 @@ impl PageFrame {
     }
     fn present(&self) -> bool {
         match self {
-            Self::Private(_) | Self::SharedAnon(_) => true,
+            Self::Private(_) | Self::SharedAnon(_, _) => true,
             Self::Shared { page, .. } | Self::FilePrivate { page, .. } => page.present(),
         }
     }
     fn needs_copy(&self) -> bool {
         match self {
             Self::Private(f) => Rc::strong_count(&f.borrow()) > 1,
-            Self::Shared { .. } | Self::SharedAnon(_) => false,
+            Self::Shared { .. } | Self::SharedAnon(_, _) => false,
             Self::FilePrivate { copy, .. } => copy
                 .borrow()
                 .as_ref()
@@ -134,7 +140,7 @@ impl PageFrame {
             Self::FilePrivate { copy, .. } => {
                 copy.replace(Some(dst));
             }
-            Self::Shared { .. } | Self::SharedAnon(_) => unreachable!(),
+            Self::Shared { .. } | Self::SharedAnon(_, _) => unreachable!(),
         }
         Ok(())
     }
@@ -152,7 +158,7 @@ enum TailKind {
     Private {
         lazy_locked: bool,
     },
-    SharedAnon,
+    SharedAnon(u64),
     SharedFile {
         file: Arc<OpenFileDescription>,
         last_offset: u64,
@@ -247,6 +253,174 @@ impl Memory {
 
     pub fn locked_bytes_counter(&self) -> Arc<AtomicU64> {
         self.locked_bytes.clone()
+    }
+
+    /// 按 Linux `/proc/<pid>/maps` 格式导出当前地址空间的已映射与懒分配匿名区间。
+    pub fn format_maps(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let heap_start = self
+            .heap_base
+            .checked_next_multiple_of(PAGE_SIZE)
+            .unwrap_or(usize::MAX);
+        let heap_end = self
+            .brk
+            .checked_next_multiple_of(PAGE_SIZE)
+            .unwrap_or(usize::MAX);
+        let has_heap = self.heap_base != 0 && self.brk > self.heap_base && heap_start < heap_end;
+        let classify_private_anon =
+            |start: usize, end: usize, is_stack: bool| -> alloc::string::String {
+                if is_stack {
+                    alloc::string::String::from(" [stack]")
+                } else if has_heap && start >= heap_start && end <= heap_end {
+                    alloc::string::String::from(" [heap]")
+                } else {
+                    alloc::string::String::new()
+                }
+            };
+        struct Seg {
+            start: usize,
+            end: usize,
+            flags: Flags,
+            shared: bool,
+            shared_anon_id: u64,
+            file_offset: u64,
+            dev: u64,
+            ino: u64,
+            label: alloc::string::String,
+        }
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut file_meta_cache: BTreeMap<usize, (u64, u64, bool)> = BTreeMap::new();
+        for (&vpn, page) in self.pages.borrow().range(..VirtAddr(SIGNAL_RETURN).floor()) {
+            let start = vpn.start_addr().0;
+            let end = start + PAGE_SIZE;
+            let shared = matches!(
+                page.frame,
+                PageFrame::SharedAnon(_, _) | PageFrame::Shared { .. }
+            );
+            let (shared_anon_id, file_offset, dev, ino, label) = match &page.frame {
+                PageFrame::Shared { page: fp, .. } | PageFrame::FilePrivate { page: fp, .. } => {
+                    let file = fp.file();
+                    let file_key = alloc::sync::Arc::as_ptr(&file) as usize;
+                    let (dev, ino, deleted) =
+                        *file_meta_cache.entry(file_key).or_insert_with(|| {
+                            file.stat()
+                                .map_or((0, file.ino(), false), |m| (m.dev, m.ino, m.nlink == 0))
+                        });
+                    let path = file.path_hint();
+                    let label = if path.is_empty() {
+                        alloc::string::String::new()
+                    } else if deleted {
+                        alloc::format!(" {path} (deleted)")
+                    } else {
+                        alloc::format!(" {path}")
+                    };
+                    (0, fp.offset(), dev, ino, label)
+                }
+                PageFrame::Private(_) => {
+                    (0, 0, 0, 0, classify_private_anon(start, end, page.is_stack))
+                }
+                PageFrame::SharedAnon(_, rid) => (*rid, 0, 0, 0, alloc::string::String::new()),
+            };
+            segs.push(Seg {
+                start,
+                end,
+                flags: page.flags,
+                shared,
+                shared_anon_id,
+                file_offset,
+                dev,
+                ino,
+                label,
+            });
+        }
+        for area in self.lazy_anon.borrow().iter() {
+            if area.is_stack || !has_heap {
+                segs.push(Seg {
+                    start: area.range.start,
+                    end: area.range.end,
+                    flags: area.flags,
+                    shared: false,
+                    shared_anon_id: 0,
+                    file_offset: 0,
+                    dev: 0,
+                    ino: 0,
+                    label: classify_private_anon(area.range.start, area.range.end, area.is_stack),
+                });
+                continue;
+            }
+            let mut cuts = [area.range.start, area.range.end, heap_start, heap_end];
+            cuts.sort_unstable();
+            for pair in cuts.windows(2) {
+                let s = pair[0].max(area.range.start);
+                let e = pair[1].min(area.range.end);
+                if s >= e {
+                    continue;
+                }
+                segs.push(Seg {
+                    start: s,
+                    end: e,
+                    flags: area.flags,
+                    shared: false,
+                    shared_anon_id: 0,
+                    file_offset: 0,
+                    dev: 0,
+                    ino: 0,
+                    label: classify_private_anon(s, e, false),
+                });
+            }
+        }
+        segs.sort_unstable_by_key(|s| s.start);
+        let mut merged: Vec<Seg> = Vec::new();
+        for seg in segs {
+            let can_merge = if let Some(last) = merged.last() {
+                last.end == seg.start
+                    && last.flags == seg.flags
+                    && last.shared == seg.shared
+                    && last.shared_anon_id == seg.shared_anon_id
+                    && last.dev == seg.dev
+                    && last.ino == seg.ino
+                    && last.label == seg.label
+                    && (last.ino == 0
+                        || last
+                            .file_offset
+                            .saturating_add((last.end - last.start) as u64)
+                            == seg.file_offset)
+            } else {
+                false
+            };
+            if can_merge {
+                merged.last_mut().unwrap().end = seg.end;
+            } else {
+                merged.push(seg);
+            }
+        }
+        let mut out = alloc::string::String::new();
+        for seg in merged {
+            let r = if seg.flags.contains(Flags::R) {
+                'r'
+            } else {
+                '-'
+            };
+            let w = if seg.flags.contains(Flags::W) {
+                'w'
+            } else {
+                '-'
+            };
+            let x = if seg.flags.contains(Flags::X) {
+                'x'
+            } else {
+                '-'
+            };
+            let s = if seg.shared { 's' } else { 'p' };
+            let major = ((seg.dev >> 8) & 0xfff) | ((seg.dev >> 32) & 0xffff_f000);
+            let minor = (seg.dev & 0xff) | ((seg.dev >> 12) & 0xffff_ff00);
+            let _ = writeln!(
+                out,
+                "{:012x}-{:012x} {r}{w}{x}{s} {:08x} {major:02x}:{minor:02x} {}{}",
+                seg.start, seg.end, seg.file_offset, seg.ino, seg.label
+            );
+        }
+        out
     }
 
     fn locked_bytes_usize(&self) -> usize {
@@ -1267,7 +1441,7 @@ impl Memory {
                 PageFrame::Shared { page, .. } => {
                     return Ok(Key::File(page.clone(), va.page_offset()));
                 }
-                PageFrame::SharedAnon(frame) => {
+                PageFrame::SharedAnon(frame, _) => {
                     return Ok(Key::Anonymous(frame.clone(), va.page_offset()));
                 }
                 _ => {}
@@ -1329,9 +1503,12 @@ impl Memory {
             return Err(EAGAIN);
         }
         let start = range.start;
+        let region_id = next_shared_anon_id();
         for (i, frame) in frames.iter().enumerate() {
             let vpn = VirtAddr(start + i * PAGE_SIZE).floor();
-            if let Err(e) = self.insert_frame(vpn, flags, PageFrame::SharedAnon(frame.clone())) {
+            if let Err(e) =
+                self.insert_frame(vpn, flags, PageFrame::SharedAnon(frame.clone(), region_id))
+            {
                 self.release(start..start + i * PAGE_SIZE);
                 self.prune_range(start..start + (i + 1) * PAGE_SIZE);
                 return Err(e);
@@ -1745,6 +1922,11 @@ impl Memory {
             .get_mut()
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
+        let shared_anon_id = if file.is_none() && shared {
+            next_shared_anon_id()
+        } else {
+            0
+        };
         for addr in range.clone().step_by(PAGE_SIZE) {
             let vpn = VirtAddr(addr).floor();
             let frame = if let Some(f) = file {
@@ -1758,7 +1940,7 @@ impl Memory {
                     }
                 }
             } else if shared {
-                PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?))
+                PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?), shared_anon_id)
             } else {
                 PageFrame::zeroed()?
             };
@@ -2184,7 +2366,7 @@ impl Memory {
                 }
                 0
             }
-            TailKind::SharedAnon => {
+            TailKind::SharedAnon(_) => {
                 if count > mm::available_frames() {
                     return Err(ENOMEM);
                 }
@@ -2206,8 +2388,8 @@ impl Memory {
         for (idx, addr) in tail.range.clone().step_by(PAGE_SIZE).enumerate() {
             let frame = match &kind {
                 TailKind::Private { .. } => PageFrame::zeroed()?,
-                TailKind::SharedAnon => {
-                    PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?))
+                TailKind::SharedAnon(rid) => {
+                    PageFrame::SharedAnon(Rc::new(mm::alloc_frame().ok_or(ENOMEM)?), *rid)
                 }
                 TailKind::SharedFile {
                     file,
@@ -2292,7 +2474,7 @@ impl Memory {
                     PageFrame::Private(_) | PageFrame::FilePrivate { .. } => {
                         TailKind::Private { lazy_locked: false }
                     }
-                    PageFrame::SharedAnon(_) => TailKind::SharedAnon,
+                    PageFrame::SharedAnon(_, rid) => TailKind::SharedAnon(*rid),
                     PageFrame::Shared { page, may_write } => TailKind::SharedFile {
                         file: page.file(),
                         last_offset: page.offset(),

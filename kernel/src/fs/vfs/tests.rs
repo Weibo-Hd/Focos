@@ -918,6 +918,170 @@ fn proc_formats_task_status_and_stat() {
     assert!(read("/proc/42/stat").starts_with("42 (worker) S 3 "));
 }
 
+#[test]
+fn proc_exposes_sys_constants_maps_and_fd_symlinks() {
+    use super::{ProcFs, ProcStateProvider};
+    use alloc::{string::String, vec};
+
+    struct Provider;
+
+    impl ProcStateProvider for Provider {
+        fn mounts_text(&self) -> String {
+            String::new()
+        }
+
+        fn memory_kib(&self) -> (u64, u64) {
+            (0, 0)
+        }
+
+        fn pid_exists(&self, pid: u64) -> bool {
+            matches!(pid, 42 | 43)
+        }
+
+        fn pid_maps(&self, pid: Option<u64>) -> Result<String, FsError> {
+            match pid {
+                None | Some(42) => Ok("000000020000-000000021000 r-xp 00000000 00:00 0\n".into()),
+                Some(43) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn pid_fds(&self, pid: Option<u64>) -> Result<alloc::vec::Vec<usize>, FsError> {
+            match pid {
+                None | Some(42) => Ok(vec![0, 3]),
+                Some(43) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn pid_fd_mode(&self, pid: Option<u64>, fd: usize) -> Option<u16> {
+            match (pid, fd) {
+                (None | Some(42) | Some(43), 0 | 3) => Some(0o120700),
+                _ => None,
+            }
+        }
+
+        fn pid_fd_target(&self, pid: Option<u64>, fd: usize) -> Result<String, FsError> {
+            match (pid, fd) {
+                (None | Some(42), 0) => Ok("/dev/console".into()),
+                (None | Some(42), 3) => Ok("anon_inode:[eventfd]".into()),
+                (Some(43), _) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn check_pid_ptrace_read(&self, pid: Option<u64>) -> Result<(), FsError> {
+            match pid {
+                None | Some(42) => Ok(()),
+                Some(43) => Err(FsError::PermissionDenied),
+                _ => Err(FsError::NotFound),
+            }
+        }
+
+        fn pid_fd_owner(&self, pid: Option<u64>) -> Option<(u32, u32)> {
+            match pid {
+                None | Some(42) => Some((1000, 1000)),
+                Some(43) => Some((0, 0)),
+                _ => None,
+            }
+        }
+    }
+
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mount("/proc", Arc::new(ProcFs::new(Arc::new(Provider))))
+        .unwrap();
+    let read = |path, creds: &FsCreds| {
+        let file = vfs.open_as("/", path, OpenFlags::RDONLY, 0, creds).unwrap();
+        let mut text = [0; 256];
+        let len = file.read(&mut text).unwrap();
+        String::from_utf8(text[..len].to_vec()).unwrap()
+    };
+
+    let root = FsCreds::root();
+    let user = fs_creds(1000, 1000, &[]);
+
+    assert_eq!(read("/proc/sys/kernel/tainted", &root), "0\n");
+    assert_eq!(read("/proc/sys/kernel/shmmax", &root), "67108864\n");
+    assert_eq!(read("/proc/sys/kernel/shmall", &root), "16384\n");
+    assert_eq!(read("/proc/sys/kernel/shmmni", &root), "4096\n");
+    assert_eq!(read("/proc/sys/fs/pipe-max-size", &root), "1048576\n");
+    assert_eq!(
+        vfs.open_as("/", "/proc/sys/kernel/tainted", OpenFlags::WRONLY, 0, &root)
+            .err(),
+        Some(FsError::ReadOnly)
+    );
+
+    assert!(read("/proc/self/maps", &user).contains("r-xp"));
+    assert!(read("/proc/42/maps", &user).contains("r-xp"));
+    let maps43 = vfs.stat_as("/", "/proc/43/maps", true, &user).unwrap();
+    assert_eq!(maps43.size, 0);
+    assert_eq!(maps43.mode, 0o100444);
+    assert!(
+        vfs.open_as("/", "/proc/43/maps", OpenFlags::PATH, 0, &user)
+            .is_ok()
+    );
+    assert_eq!(
+        vfs.open_as("/", "/proc/43/maps", OpenFlags::RDONLY, 0, &user)
+            .err(),
+        Some(FsError::PermissionDenied)
+    );
+
+    let fd_dir = vfs
+        .open_as(
+            "/",
+            "/proc/42/fd",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            0,
+            &user,
+        )
+        .unwrap();
+    let names: alloc::vec::Vec<String> = fd_dir
+        .read_dir()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.contains(&String::from("0")));
+    assert!(names.contains(&String::from("3")));
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/0", &user).unwrap(),
+        "/dev/console"
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/3", &user).unwrap(),
+        "anon_inode:[eventfd]"
+    );
+    // 非规范数字路径名必须返回 NotFound。
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/042/fd/0", &user).err(),
+        Some(FsError::NotFound)
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/00", &user).err(),
+        Some(FsError::NotFound)
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/42/fd/+0", &user).err(),
+        Some(FsError::NotFound)
+    );
+    // 跨用户访问受 0500 DAC 与 ptrace-read 共同保护。
+    assert_eq!(
+        vfs.open_as(
+            "/",
+            "/proc/43/fd",
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+            0,
+            &user
+        )
+        .err(),
+        Some(FsError::PermissionDenied)
+    );
+    assert_eq!(
+        vfs.readlink_as("/", "/proc/43/fd/0", &user).err(),
+        Some(FsError::PermissionDenied)
+    );
+}
+
 fn fs_creds(uid: u32, gid: u32, groups: &[u32]) -> FsCreds {
     FsCreds {
         uid,
@@ -1538,7 +1702,55 @@ fn devfs_char_devices_report_real_rdev() {
     // 普通文件没有设备号。
     let root = vfs.stat("/", "/", false).unwrap();
     assert_eq!(root.rdev, 0);
+    // tty 和 console 共用控制台 I/O，但设备号必须区分开：5:0 与 5:1。
+    let tty = vfs.stat("/", "/dev/tty", false).unwrap();
+    assert_eq!(tty.rdev, 5 << 8, "/dev/tty 应该是 5:0");
+    assert_eq!(null.rdev, (1 << 8) | 3);
+    let console = vfs.stat("/", "/dev/console", false).unwrap();
+    assert_eq!(console.rdev, (5 << 8) | 1, "/dev/console 应该是 5:1");
     vfs.umount("/dev").unwrap();
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
+}
+
+/// 同一设备走 stat 和走 statx 必须拿到一致的主次设备号。
+#[test]
+fn stat_and_statx_agree_on_rdev() {
+    use crate::fs::{stat_bytes, statx_bytes};
+    let meta = |rdev: u64| crate::fs::Metadata {
+        dev: 2,
+        ino: 2,
+        kind: crate::fs::NodeKind::CharDevice,
+        mode: 0o020666,
+        rdev,
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        size: 0,
+        blocks: 0,
+        atime: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    let at = |data: &[u8], offset: usize| {
+        u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+    };
+    for (name, rdev, major, minor) in [
+        ("/dev/null", (1u64 << 8) | 3, 1u32, 3u32),
+        ("/dev/tty", 5u64 << 8, 5, 0),
+        ("/dev/console", (5u64 << 8) | 1, 5, 1),
+        ("块设备槽 0", 2u64 << 8, 2, 0),
+        ("块设备槽 3", (2u64 << 8) | 3, 2, 3),
+    ] {
+        let m = meta(rdev);
+        let legacy = stat_bytes(&m);
+        assert_eq!(
+            u64::from_le_bytes(legacy[32..40].try_into().unwrap()),
+            rdev,
+            "{name}: st_rdev"
+        );
+        let extended = statx_bytes(&m);
+        assert_eq!(at(&extended, 128), major, "{name}: stx_rdev_major");
+        assert_eq!(at(&extended, 132), minor, "{name}: stx_rdev_minor");
+    }
 }

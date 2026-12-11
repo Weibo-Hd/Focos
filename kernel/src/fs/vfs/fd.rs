@@ -209,11 +209,30 @@ impl OpenFileDescription {
         &self.path_hint
     }
 
+    /// 若打开节点是块设备，返回其共享块设备句柄。
+    pub fn block_device(&self) -> Option<Arc<dyn crate::block::SharedBlockDevice>> {
+        self.mount.fs.block_device(self.ino)
+    }
+
+    /// 若打开节点是 `/dev/loop<n>`，返回其回环设备句柄。
+    pub fn loop_device(&self) -> Option<Arc<super::LoopDevice>> {
+        self.mount.fs.loop_device(self.ino)
+    }
+
+    /// 若打开节点是 `/dev/loop-control`，返回控制器句柄。
+    pub fn loop_control(&self) -> Option<&super::LoopControl> {
+        self.mount.fs.loop_control(self.ino)
+    }
+
     pub fn readlink(&self) -> Result<String, FsError> {
         if self.kind != NodeKind::Symlink {
             return Err(FsError::InvalidInput);
         }
         self.mount.fs.read_symlink(self.ino)
+    }
+
+    pub fn check_open(&self, flags: OpenFlags) -> Result<(), FsError> {
+        self.mount.fs.on_open(self.ino, flags)
     }
 
     /// 定位读写供文件映射使用，保持文件描述符共享偏移不变。
@@ -499,6 +518,10 @@ impl<F: Clone> FdTable<F> {
 
     pub fn get(&self, fd: usize) -> Result<F, FsError> {
         self.get_ref(fd).cloned()
+    }
+
+    pub fn open_fds(&self) -> alloc::vec::Vec<usize> {
+        self.slots.keys().copied().collect()
     }
 
     pub fn is_cloexec(&self, fd: usize) -> Result<bool, FsError> {

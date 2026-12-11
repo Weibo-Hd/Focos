@@ -33,6 +33,8 @@ pub enum FsError {
     NotBlockDevice,
     NoDevice,
     Overflow,
+    /// `/proc/<pid>/fd/<n>` 魔法链接指向非 VFS 内核文件对象（如 pipe/socketpair/eventfd/timerfd/epoll）。
+    ExternalFd(Option<u64>, usize),
 }
 
 impl FsError {
@@ -65,6 +67,7 @@ impl FsError {
             Self::NotEmpty => 39,         // ENOTEMPTY
             Self::TooManySymlinks => 40,  // ELOOP
             Self::Overflow => 75,         // EOVERFLOW
+            Self::ExternalFd(_, _) => 2,  // ENOENT（未接管的 VFS 路径操作按不存在处理）
             Self::Corrupted => 117,       // EUCLEAN
         }
     }

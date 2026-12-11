@@ -175,6 +175,24 @@ impl BootVolume {
         self.open_at_as(PathBase::Root, path, flags, mode, &FsCreds::root())
     }
 
+    pub(super) fn open_at_as_fs_err(
+        &self,
+        base: PathBase<'_>,
+        path: &str,
+        flags: OpenFlags,
+        mode: u16,
+        creds: &FsCreds,
+    ) -> core::result::Result<Arc<OpenFileDescription>, FsError> {
+        let node = self.vfs.open_as(base, path, flags, mode, creds)?;
+        if node.kind() == NodeKind::RegularFile
+            && node.flags().contains(OpenFlags::TRUNC)
+            && node.writable()
+        {
+            self.files.mappings.truncated(&node, 0);
+        }
+        Ok(node)
+    }
+
     pub(super) fn open_at_as(
         &self,
         base: PathBase<'_>,
@@ -183,17 +201,8 @@ impl BootVolume {
         mode: u16,
         creds: &FsCreds,
     ) -> Result<Arc<OpenFileDescription>> {
-        let node = self
-            .vfs
-            .open_as(base, path, flags, mode, creds)
-            .map_err(FsError::to_errno)?;
-        if node.kind() == NodeKind::RegularFile
-            && node.flags().contains(OpenFlags::TRUNC)
-            && node.writable()
-        {
-            self.files.mappings.truncated(&node, 0);
-        }
-        Ok(node)
+        self.open_at_as_fs_err(base, path, flags, mode, creds)
+            .map_err(FsError::to_errno)
     }
 
     pub(super) fn executable_at(
@@ -205,7 +214,10 @@ impl BootVolume {
         let node = self
             .vfs
             .open_exec_as(base, path, &creds.fs_creds())
-            .map_err(FsError::to_errno)?;
+            .map_err(|e| match e {
+                FsError::ExternalFd(_, _) => EACCES,
+                other => other.to_errno(),
+            })?;
         let info = node.stat().map_err(FsError::to_errno)?;
         Ok(Executable {
             node,

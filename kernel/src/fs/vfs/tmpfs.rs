@@ -13,7 +13,7 @@ use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsCreds, FsStats, Metadata,
 const PAGE_BYTES: usize = 4096;
 const ROOT_INO: u64 = 1;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
-/// 每个 TmpFs 实例受控的页数上限（8 MiB），避免大临时文件耗尽 24 MiB 内核全局堆。
+/// 每个 TmpFs 实例受控的页数上限（8 MiB），避免大临时文件耗尽 32 MiB 内核全局堆。
 const MAX_PAGES: usize = 2048;
 /// 每个 TmpFs 实例受控的 inode 数量上限，与 `stats()` 一致。
 const MAX_INODES: usize = 4096;

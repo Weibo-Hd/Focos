@@ -1,6 +1,10 @@
 //! 当前实现的 Linux asm-generic 系统调用号和用户 ABI 标志。
 pub mod nr {
     pub const GETCWD: usize = 17;
+    pub const EVENTFD2: usize = 19;
+    pub const EPOLL_CREATE1: usize = 20;
+    pub const EPOLL_CTL: usize = 21;
+    pub const EPOLL_PWAIT: usize = 22;
     pub const DUP: usize = 23;
     pub const DUP3: usize = 24;
     pub const FCNTL: usize = 25;
@@ -51,6 +55,9 @@ pub mod nr {
     pub const SYNC: usize = 81;
     pub const FSYNC: usize = 82;
     pub const FDATASYNC: usize = 83;
+    pub const TIMERFD_CREATE: usize = 85;
+    pub const TIMERFD_SETTIME: usize = 86;
+    pub const TIMERFD_GETTIME: usize = 87;
     pub const UTIMENSAT: usize = 88;
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
@@ -62,6 +69,11 @@ pub mod nr {
     pub const GET_ROBUST_LIST: usize = 100;
     pub const GETITIMER: usize = 102;
     pub const SETITIMER: usize = 103;
+    pub const TIMER_CREATE: usize = 107;
+    pub const TIMER_GETTIME: usize = 108;
+    pub const TIMER_GETOVERRUN: usize = 109;
+    pub const TIMER_SETTIME: usize = 110;
+    pub const TIMER_DELETE: usize = 111;
     pub const KILL: usize = 129;
     pub const TKILL: usize = 130;
     pub const TGKILL: usize = 131;
@@ -119,6 +131,14 @@ pub mod nr {
     pub const GETEGID: usize = 177;
     pub const GETTID: usize = 178;
     pub const SYSINFO: usize = 179;
+    pub const MSGGET: usize = 186;
+    pub const MSGCTL: usize = 187;
+    pub const MSGRCV: usize = 188;
+    pub const MSGSND: usize = 189;
+    pub const SEMGET: usize = 190;
+    pub const SEMCTL: usize = 191;
+    pub const SEMTIMEDOP: usize = 192;
+    pub const SEMOP: usize = 193;
     pub const SHMGET: usize = 194;
     pub const SHMCTL: usize = 195;
     pub const SHMAT: usize = 196;
@@ -163,6 +183,7 @@ pub mod nr {
     pub const STATX: usize = 291;
     pub const CLOSE_RANGE: usize = 436;
     pub const FACCESSAT2: usize = 439;
+    pub const EPOLL_PWAIT2: usize = 441;
     pub const FCHMODAT2: usize = 452;
 }
 
@@ -218,3 +239,161 @@ pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_MEMLOCK: usize = 8;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_RTPRIO: usize = 14;
+
+/// RV64 Linux `struct epoll_event`（`include/uapi/linux/eventpoll.h`，非 packed，16 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub _pad: u32,
+    pub data: u64,
+}
+const _: () = assert!(core::mem::size_of::<EpollEvent>() == 16);
+const _: () = assert!(core::mem::offset_of!(EpollEvent, events) == 0);
+const _: () = assert!(core::mem::offset_of!(EpollEvent, data) == 8);
+
+impl EpollEvent {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub const fn new(events: u32, data: u64) -> Self {
+        Self {
+            events,
+            _pad: 0,
+            data,
+        }
+    }
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            events: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            _pad: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            data: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.events.to_le_bytes());
+        out[4..8].copy_from_slice(&self._pad.to_le_bytes());
+        out[8..16].copy_from_slice(&self.data.to_le_bytes());
+        out
+    }
+}
+
+/// RV64 Linux `struct __kernel_timespec`（`include/uapi/linux/time_types.h`，16 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+const _: () = assert!(core::mem::size_of::<Timespec>() == 16);
+const _: () = assert!(core::mem::offset_of!(Timespec, tv_sec) == 0);
+const _: () = assert!(core::mem::offset_of!(Timespec, tv_nsec) == 8);
+
+impl Timespec {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub const fn from_ns(ns: u64) -> Self {
+        Self {
+            tv_sec: (ns / 1_000_000_000) as i64,
+            tv_nsec: (ns % 1_000_000_000) as i64,
+        }
+    }
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            tv_sec: i64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            tv_nsec: i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.tv_sec.to_le_bytes());
+        out[8..16].copy_from_slice(&self.tv_nsec.to_le_bytes());
+        out
+    }
+
+    pub fn checked_nonneg_ns(self) -> Option<u64> {
+        if self.tv_sec < 0 || !(0..1_000_000_000).contains(&self.tv_nsec) {
+            return None;
+        }
+        Some(
+            (self.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(self.tv_nsec as u64),
+        )
+    }
+}
+
+/// RV64 Linux `struct __kernel_itimerspec`（`include/uapi/linux/time_types.h`，32 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Itimerspec {
+    pub it_interval: Timespec,
+    pub it_value: Timespec,
+}
+const _: () = assert!(core::mem::size_of::<Itimerspec>() == 32);
+const _: () = assert!(core::mem::offset_of!(Itimerspec, it_interval) == 0);
+const _: () = assert!(core::mem::offset_of!(Itimerspec, it_value) == 16);
+
+impl Itimerspec {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub const fn from_ns(interval_ns: u64, value_ns: u64) -> Self {
+        Self {
+            it_interval: Timespec::from_ns(interval_ns),
+            it_value: Timespec::from_ns(value_ns),
+        }
+    }
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        Self {
+            it_interval: Timespec::from_bytes(raw[0..16].try_into().unwrap()),
+            it_value: Timespec::from_bytes(raw[16..32].try_into().unwrap()),
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..16].copy_from_slice(&self.it_interval.to_bytes());
+        out[16..32].copy_from_slice(&self.it_value.to_bytes());
+        out
+    }
+}
+
+/// RV64 Linux `struct sigevent`（`include/uapi/asm-generic/siginfo.h`，64 字节）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sigevent {
+    pub sigev_value: u64,
+    pub sigev_signo: i32,
+    pub sigev_notify: i32,
+    pub sigev_notify_tid: i32,
+    pub _pad: [i32; 11],
+}
+const _: () = assert!(core::mem::size_of::<Sigevent>() == 64);
+const _: () = assert!(core::mem::offset_of!(Sigevent, sigev_value) == 0);
+const _: () = assert!(core::mem::offset_of!(Sigevent, sigev_signo) == 8);
+const _: () = assert!(core::mem::offset_of!(Sigevent, sigev_notify) == 12);
+const _: () = assert!(core::mem::offset_of!(Sigevent, sigev_notify_tid) == 16);
+
+impl Sigevent {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    pub fn from_bytes(raw: &[u8; Self::SIZE]) -> Self {
+        let mut pad = [0i32; 11];
+        for (i, slot) in pad.iter_mut().enumerate() {
+            let off = 20 + i * 4;
+            *slot = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        }
+        Self {
+            sigev_value: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            sigev_signo: i32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            sigev_notify: i32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            sigev_notify_tid: i32::from_le_bytes(raw[16..20].try_into().unwrap()),
+            _pad: pad,
+        }
+    }
+}
