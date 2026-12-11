@@ -1063,10 +1063,11 @@ fn udp_target(members: &[UdpMember], from: IpEndpoint, to: IpAddress) -> Option<
     };
     // 先筛掉不合格的候选：
     // - 绑定到具体地址的，地址族和目的地址都必须对上；
-    // - 绑定通配地址的保留双栈行为（原版 iperf 的 v6 通配监听要能收 v4 报文）。
+    // - 绑定通配地址的只允许同族，外加"IPv6 通配收 IPv4"这一条双栈约定
+    //   （原版 iperf 的 v6 通配监听需要它；反向不成立，IPv4 通配不收 IPv6）。
     let eligible = |member: &UdpMember| {
         if member.any_addr {
-            true
+            member.family == family || (member.family == 10 && family == 2)
         } else {
             member.family == family && member.bound == Some(to)
         }
