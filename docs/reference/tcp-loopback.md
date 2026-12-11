@@ -238,3 +238,13 @@ udp: conn B got two after close
 | `/glibc/netperf` | `/lib/ld-linux-riscv64-lp64d.so.1` |
 
 原盘根目录只有 `dev glibc lost+found musl proc sys tmp`，**没有 `/lib`**；`/musl/lib` 下只有 `libc.so` 和几个测试用 DSO，没有以加载器命名的文件。所以 execve 在解析解释器时返回 ENOENT，shell 报 "not found"——这就是首个可证实的路径缺口。iperf3 两套都是静态链接（无 PT_INTERP），所以不受影响。
+
+## 第 15 轮：跨族通配收紧（2026-12-11）
+
+`udp_target` 之前对所有 `any_addr` 直接放行，AF_INET 的 IPv4 通配 socket 也能收到 IPv6 报文。现在通配候选只接受同族，外加"IPv6 通配收 IPv4"这一条双栈约定；反向不成立。
+
+单测补了反向负例（IPv4 通配收 IPv6 必须不投），原有的 v6 通配收 v4 正例保留。
+
+**`IPV6_V6ONLY` 的当前限制**：这个双栈行为是写死的一条约定，没有按 socket 配置的能力——`setsockopt(IPV6_V6ONLY)` 现在只被接受（返回 0），不改变分发行为；需要真正可分的时候再补。
+
+验收：定向用例 PASS，musl/glibc 原版 iperf 组各 6/6。
