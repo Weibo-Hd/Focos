@@ -1373,7 +1373,552 @@ fn check_vfat_mount() {
 
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
     check_lazy_anon_mmap();
+    check_proc_file_pipe_primitives();
     check_m2_runtime_extras();
+}
+
+fn check_proc_file_pipe_primitives() {
+    #[repr(C)]
+    struct IoVec {
+        iov_base: usize,
+        iov_len: usize,
+    }
+    const _: () = assert!(core::mem::size_of::<IoVec>() == 16);
+    const _: () = assert!(core::mem::offset_of!(IoVec, iov_len) == 8);
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct RLimit64 {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    const _: () = assert!(core::mem::size_of::<RLimit64>() == 16);
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Stat {
+        st_dev: u64,
+        st_ino: u64,
+        st_mode: u32,
+        st_nlink: u32,
+        st_uid: u32,
+        st_gid: u32,
+        st_rdev: u64,
+        __pad1: u64,
+        st_size: i64,
+        st_blksize: i32,
+        __pad2: i32,
+        st_blocks: i64,
+        st_atime: i64,
+        st_atime_nsec: i64,
+        st_mtime: i64,
+        st_mtime_nsec: i64,
+        st_ctime: i64,
+        st_ctime_nsec: i64,
+        __unused: [u32; 2],
+    }
+    const _: () = assert!(core::mem::size_of::<Stat>() == 128);
+    const _: () = assert!(core::mem::offset_of!(Stat, st_mode) == 16);
+    const _: () = assert!(core::mem::offset_of!(Stat, st_size) == 48);
+
+    const AT_FDCWD: usize = (-100isize) as usize;
+    let call6 = |nr: usize, args: [usize; 6]| syscall(nr, args);
+    let open_at = |dirfd: usize, path: &[u8], flags: usize, mode: usize| -> isize {
+        call6(56, [dirfd, path.as_ptr() as usize, flags, mode, 0, 0])
+    };
+
+    // 1. PID 1 信号免疫：对 PID 1 发送 SIGKILL 不应杀死 init。
+    assert_eq!(call(129, 1, 9, 0), 0);
+
+    // 2. F_SETPIPE_SZ / F_GETPIPE_SZ：真实扩容、2 的幂取整、EBUSY、负数 EINVAL、0 夹到单页、root 可超 1 MiB、非管道 EBADF。
+    let mut p_sz = [0i32; 2];
+    assert_eq!(call(59, p_sz.as_mut_ptr() as usize, 0x800, 0), 0); // O_NONBLOCK
+    assert_eq!(call(25, p_sz[1] as usize, 1032, 0), 4096);
+    assert_eq!(call(25, p_sz[1] as usize, 1031, 8192), 8192);
+    assert_eq!(call(25, p_sz[1] as usize, 1032, 0), 8192);
+    let big_pipe_buf = [0x33u8; 8192];
+    assert_eq!(write(p_sz[1] as usize, &big_pipe_buf), 8192);
+    assert_eq!(call(25, p_sz[1] as usize, 1031, 4096), -16); // EBUSY (< buffered)
+    assert_eq!(call(25, p_sz[1] as usize, 1031, 12288), 16384); // power-of-two rounding
+    assert_eq!(call(25, p_sz[1] as usize, 1031, 0xffff_ffff), -22); // negative -> EINVAL
+    assert_eq!(call(25, 0, 1032, 0), -9); // non-pipe -> EBADF
+    assert_eq!(call(25, 0, 1031, 4096), -9); // non-pipe -> EBADF
+    assert_eq!(call(57, p_sz[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, p_sz[1] as usize, 0, 0), 0);
+
+    let mut sz_p = [0i32; 2];
+    assert_eq!(call(59, sz_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(25, sz_p[1] as usize, 1031, 0), 4096);
+    assert_eq!(
+        call(25, sz_p[1] as usize, 1031, 2 * 1024 * 1024),
+        2 * 1024 * 1024
+    );
+    assert_eq!(call(57, sz_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, sz_p[1] as usize, 0, 0), 0);
+
+    // 3. mincore + MADV_WILLNEED：区分懒匿名未触碰页（0）与已触碰/预落页（1），越界 len=0 报 ENOMEM，vec 位于未触碰页时先采样再写回。
+    assert_eq!(call(232, 0x40_0000_0000, 0, 0), -12); // high addr len=0 -> ENOMEM
+    let mc = syscall(222, [0, 8192, 3, 0x22, usize::MAX, 0]);
+    assert!(mc > 0);
+    let mc = mc as usize;
+    unsafe { *(mc as *mut u8) = 1 };
+    assert_eq!(call(232, mc, 8192, 0), -14); // EFAULT
+    let mut vec = [0xffu8; 2];
+    assert_eq!(call(232, mc, 8192, vec.as_mut_ptr() as usize), 0);
+    assert_eq!(vec, [1, 0]);
+    // vec_ptr 落在未触碰第 2 页上时，采样仍应看到 [1, 0]，写回后再物化该页。
+    assert_eq!(call(232, mc, 8192, mc + 4096), 0);
+    assert_eq!(unsafe { *(mc as *const u8).add(4096) }, 1);
+    assert_eq!(unsafe { *(mc as *const u8).add(4097) }, 0);
+    assert_eq!(call(232, mc, 8192, vec.as_mut_ptr() as usize), 0);
+    assert_eq!(vec, [1, 1]);
+    assert_eq!(call(215, mc, 8192, 0), 0);
+
+    let mc2 = syscall(222, [0, 8192, 3, 0x22, usize::MAX, 0]);
+    assert!(mc2 > 0);
+    let mc2 = mc2 as usize;
+    assert_eq!(call(233, mc2, 8192, 3), 0); // MADV_WILLNEED 预落页
+    assert_eq!(call(232, mc2, 8192, vec.as_mut_ptr() as usize), 0);
+    assert_eq!(vec, [1, 1]);
+    assert_eq!(call(215, mc2, 8192, 0), 0);
+
+    // 4. fallocate + SEEK_DATA / SEEK_HOLE + RLIMIT_FSIZE（打洞豁免、扩展拦截、TmpFs 真实块分配/释放）。
+    assert_eq!(call6(47, [usize::MAX, 0, usize::MAX, 0, 0, 0]), -9); // invalid fd -> EBADF
+    assert_eq!(call(62, 0, 0, 3), -29); // console SEEK_DATA -> ESPIPE
+    let dir_fd = open_at(AT_FDCWD, b"/tmp\0", 0o200000, 0);
+    assert!(dir_fd >= 0);
+    assert_eq!(call(62, dir_fd as usize, 0, 3), -22); // dir SEEK_DATA -> EINVAL
+    assert_eq!(call(62, dir_fd as usize, 0, 4), -22); // dir SEEK_HOLE -> EINVAL
+    let ffd = open_at(AT_FDCWD, b"/tmp/falloc-test\0", 0o102, 0o600);
+    assert!(ffd >= 0);
+    assert_eq!(call6(47, [ffd as usize, 1, 0, 4096, 0, 0]), -95); // KEEP_SIZE alone -> EOPNOTSUPP
+    assert_eq!(call6(47, [ffd as usize, 0, 0, 4096, 0, 0]), 0);
+    let mut st = Stat::default();
+    assert_eq!(
+        call(80, ffd as usize, (&mut st as *mut Stat) as usize, 0),
+        0
+    );
+    assert_eq!(st.st_size, 4096);
+    assert!(st.st_blocks > 0); // TmpFs 真实预分配页
+    assert_eq!(write(ffd as usize, b"ABCD"), 4);
+    assert_eq!(call6(47, [ffd as usize, 3, 1, 2, 0, 0]), 0); // PUNCH_HOLE | KEEP_SIZE
+    assert_eq!(call(62, ffd as usize, 0, 0), 0);
+    assert_eq!(call(62, ffd as usize, 0, 3), 0); // SEEK_DATA
+    assert_eq!(call(62, ffd as usize, 0, 4), 4096); // SEEK_HOLE -> EOF
+    assert_eq!(call(62, ffd as usize, 4096, 4), -6); // past EOF -> ENXIO
+    assert_eq!(call(62, ffd as usize, 0, 0), 0);
+    let mut fbuf = [0u8; 4];
+    assert_eq!(read(ffd as usize, &mut fbuf), 4);
+    assert_eq!(&fbuf, b"A\0\0D");
+    assert_eq!(call6(47, [ffd as usize, 3, 0, 4096, 0, 0]), 0); // 整页打洞释放 TmpFs 页
+    assert_eq!(
+        call(80, ffd as usize, (&mut st as *mut Stat) as usize, 0),
+        0
+    );
+    assert_eq!(st.st_size, 4096);
+    assert_eq!(st.st_blocks, 0);
+
+    // RLIMIT_FSIZE < size 时：PUNCH_HOLE | KEEP_SIZE 仅在既有长度内打洞应成功，扩展应返回 -EFBIG（并投递 SIGXFSZ）。
+    let child = fork();
+    if child == 0 {
+        #[repr(C)]
+        struct KernelSigAction {
+            sa_handler: usize,
+            sa_flags: usize,
+            sa_mask: u64,
+        }
+        const _: () = assert!(core::mem::size_of::<KernelSigAction>() == 24);
+        let ignore = KernelSigAction {
+            sa_handler: 1,
+            sa_flags: 0,
+            sa_mask: 0,
+        };
+        assert_eq!(
+            call6(
+                134,
+                [25, (&ignore as *const KernelSigAction) as usize, 0, 8, 0, 0]
+            ),
+            0
+        ); // SIGXFSZ = SIG_IGN
+        let lim = RLimit64 {
+            rlim_cur: 16,
+            rlim_max: 16,
+        };
+        assert_eq!(call(164, 1, (&lim as *const RLimit64) as usize, 0), 0); // setrlimit(RLIMIT_FSIZE)
+        assert_eq!(call6(47, [ffd as usize, 3, 0, 64, 0, 0]), 0);
+        assert_eq!(call6(47, [ffd as usize, 0, 0, 8192, 0, 0]), -27); // EFBIG
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(57, ffd as usize, 0, 0), 0);
+    assert_eq!(
+        call(35, AT_FDCWD, b"/tmp/falloc-test\0".as_ptr() as usize, 0),
+        0
+    );
+
+    // 5. mknodat（/tmp 下普通文件与 FIFO 节点、S_IFDIR 报 EPERM、S_IFLNK 报 EINVAL、非 root 已存在路径优先 EEXIST）。
+    assert_eq!(
+        call6(
+            33,
+            [
+                AT_FDCWD,
+                b"/tmp/mk_reg\0".as_ptr() as usize,
+                0o100644,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            33,
+            [
+                AT_FDCWD,
+                b"/tmp/mk_fifo\0".as_ptr() as usize,
+                0o010644,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        call6(
+            33,
+            [
+                AT_FDCWD,
+                b"/tmp/mk_dir\0".as_ptr() as usize,
+                0o040755,
+                0,
+                0,
+                0
+            ]
+        ),
+        -1
+    ); // S_IFDIR -> EPERM
+    assert_eq!(
+        call6(
+            33,
+            [
+                AT_FDCWD,
+                b"/tmp/mk_lnk\0".as_ptr() as usize,
+                0o120777,
+                0,
+                0,
+                0
+            ]
+        ),
+        -22
+    ); // S_IFLNK -> EINVAL
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(
+            call6(
+                33,
+                [
+                    AT_FDCWD,
+                    b"/tmp/mk_reg\0".as_ptr() as usize,
+                    0o020600,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            -17
+        ); // EEXIST before EPERM
+        assert_eq!(
+            call6(
+                33,
+                [
+                    AT_FDCWD,
+                    b"/tmp/mk_chr\0".as_ptr() as usize,
+                    0o020600,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            -1
+        ); // non-root char device -> EPERM
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(call(35, AT_FDCWD, b"/tmp/mk_reg\0".as_ptr() as usize, 0), 0);
+    assert_eq!(
+        call(35, AT_FDCWD, b"/tmp/mk_fifo\0".as_ptr() as usize, 0),
+        0
+    );
+
+    // 6. splice / tee / vmsplice（含 S_ISUID 清除、满管阻塞/非阻塞保序、未知 flags 与 EFAULT）。
+    let mut p1 = [0i32; 2];
+    let mut p2 = [0i32; 2];
+    assert_eq!(call(59, p1.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(59, p2.as_mut_ptr() as usize, 0, 0), 0);
+    let payload = b"splice-tee-ok";
+    let iov = IoVec {
+        iov_base: payload.as_ptr() as usize,
+        iov_len: payload.len(),
+    };
+    assert_eq!(
+        call6(
+            75,
+            [p1[1] as usize, (&iov as *const IoVec) as usize, 1, 0, 0, 0]
+        ),
+        payload.len() as isize
+    );
+    assert_eq!(
+        call6(77, [p1[0] as usize, p2[1] as usize, payload.len(), 0, 0, 0]),
+        payload.len() as isize
+    );
+    let mut out1 = [0u8; 32];
+    let mut out2 = [0u8; 32];
+    assert_eq!(
+        read(p2[0] as usize, &mut out2[..payload.len()]),
+        payload.len() as isize
+    );
+    assert_eq!(&out2[..payload.len()], payload);
+    let sp_fd = open_at(AT_FDCWD, b"/tmp/sp_out\0", 0o100 | 0o1000 | 2, 0o600);
+    assert!(sp_fd >= 0);
+    let mut off_out = 0i64;
+    assert_eq!(
+        call6(
+            76,
+            [
+                p1[0] as usize,
+                0,
+                sp_fd as usize,
+                (&mut off_out as *mut i64) as usize,
+                payload.len(),
+                0,
+            ]
+        ),
+        payload.len() as isize
+    );
+    assert_eq!(off_out as usize, payload.len());
+    assert_eq!(
+        read(sp_fd as usize, &mut out1[..payload.len()]),
+        payload.len() as isize
+    );
+    assert_eq!(&out1[..payload.len()], payload);
+    assert_eq!(call(57, sp_fd as usize, 0, 0), 0);
+    assert_eq!(call(35, AT_FDCWD, b"/tmp/sp_out\0".as_ptr() as usize, 0), 0);
+    assert_eq!(call(57, p1[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, p1[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, p2[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, p2[1] as usize, 0, 0), 0);
+
+    // 非 root 通过 fallocate / splice 修改普通文件清除 S_ISUID。
+    let suid_fd = open_at(AT_FDCWD, b"/tmp/sp_suid\0", 0o100 | 0o1000 | 2, 0o666);
+    assert!(suid_fd >= 0);
+    assert_eq!(call(52, suid_fd as usize, 0o4777, 0), 0);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(call6(47, [suid_fd as usize, 0, 0, 16, 0, 0]), 0);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(
+        call(80, suid_fd as usize, (&mut st as *mut Stat) as usize, 0),
+        0
+    );
+    assert_eq!(st.st_mode & 0o4000, 0);
+
+    assert_eq!(call(52, suid_fd as usize, 0o4777, 0), 0);
+    let mut sp_p = [0i32; 2];
+    assert_eq!(call(59, sp_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(write(sp_p[1] as usize, b"suid"), 4);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(
+            call6(76, [sp_p[0] as usize, 0, suid_fd as usize, 0, 4, 0]),
+            4
+        );
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
+    assert_eq!(
+        call(80, suid_fd as usize, (&mut st as *mut Stat) as usize, 0),
+        0
+    );
+    assert_eq!(st.st_mode & 0o4000, 0);
+    assert_eq!(call(57, sp_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, sp_p[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, suid_fd as usize, 0, 0), 0);
+    assert_eq!(
+        call(35, AT_FDCWD, b"/tmp/sp_suid\0".as_ptr() as usize, 0),
+        0
+    );
+
+    // splice 目标管道满时非阻塞返回 -EAGAIN 且不丢源管道字节，阻塞模式等待唤醒。
+    let mut fp1 = [0i32; 2];
+    let mut fp2 = [0i32; 2];
+    assert_eq!(call(59, fp1.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(59, fp2.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(25, fp2[1] as usize, 1031, 4096), 4096);
+    let fill = [b'x'; 512];
+    for _ in 0..8 {
+        assert_eq!(write(fp2[1] as usize, &fill), 512);
+    }
+    assert_eq!(write(fp1[1] as usize, b"keep1234"), 8);
+    assert_eq!(
+        call6(76, [fp1[0] as usize, 0, fp2[1] as usize, 0, 8, 2]),
+        -11
+    );
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call6(76, [fp1[0] as usize, 0, fp2[1] as usize, 0, 8, 0]), 8);
+        exit(0);
+    }
+    let mut drain = [0u8; 512];
+    for _ in 0..8 {
+        assert_eq!(read(fp2[0] as usize, &mut drain), 512);
+    }
+    assert_eq!(wait(child), 0);
+    let mut kept = [0u8; 8];
+    assert_eq!(read(fp2[0] as usize, &mut kept), 8);
+    assert_eq!(&kept, b"keep1234");
+    assert_eq!(call(57, fp1[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, fp1[1] as usize, 0, 0), 0);
+    assert_eq!(call(57, fp2[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, fp2[1] as usize, 0, 0), 0);
+
+    // splice/tee/vmsplice 未知 flags、权限/目录校验与 vmsplice 长度溢出/EFAULT 不丢管道字节。
+    let mut vm_p = [0i32; 2];
+    assert_eq!(call(59, vm_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(write(vm_p[1] as usize, b"safe"), 4);
+    assert_eq!(
+        call6(76, [dir_fd as usize, 0, vm_p[1] as usize, 0, 4, 0]),
+        -22
+    ); // splice(dir -> pipe) -> EINVAL
+    assert_eq!(call(57, dir_fd as usize, 0, 0), 0);
+    assert_eq!(
+        call6(77, [vm_p[1] as usize, vm_p[1] as usize, 4, 0, 0, 0]),
+        -9
+    ); // tee(write-only fd_in) -> EBADF
+    assert_eq!(
+        call6(77, [vm_p[0] as usize, vm_p[0] as usize, 4, 0, 0, 0]),
+        -9
+    ); // tee(read-only fd_out) -> EBADF
+    let overflow_iov = IoVec {
+        iov_base: payload.as_ptr() as usize,
+        iov_len: usize::MAX,
+    };
+    assert_eq!(
+        call6(
+            75,
+            [
+                vm_p[1] as usize,
+                (&overflow_iov as *const IoVec) as usize,
+                1,
+                0,
+                0,
+                0
+            ]
+        ),
+        -22
+    ); // vmsplice total iov_len > isize::MAX -> EINVAL without writing
+    assert_eq!(
+        call6(76, [vm_p[0] as usize, 0, vm_p[1] as usize, 0, 4, 0x100]),
+        -22
+    );
+    assert_eq!(
+        call6(77, [vm_p[0] as usize, vm_p[1] as usize, 4, 0x100, 0, 0]),
+        -22
+    );
+    let bad_iov = IoVec {
+        iov_base: 0,
+        iov_len: 4,
+    };
+    assert_eq!(
+        call6(
+            75,
+            [
+                vm_p[0] as usize,
+                (&bad_iov as *const IoVec) as usize,
+                1,
+                0x100,
+                0,
+                0
+            ]
+        ),
+        -22
+    );
+    assert_eq!(
+        call6(
+            75,
+            [
+                vm_p[0] as usize,
+                (&bad_iov as *const IoVec) as usize,
+                1,
+                0,
+                0,
+                0
+            ]
+        ),
+        -14
+    );
+    let mut safe_buf = [0u8; 4];
+    assert_eq!(read(vm_p[0] as usize, &mut safe_buf), 4);
+    assert_eq!(&safe_buf, b"safe");
+    assert_eq!(call(57, vm_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, vm_p[1] as usize, 0, 0), 0);
+
+    // 扩容后单次 splice 超过 4 KiB（8192 字节）应一次性搬完，不截断在 4096；只读 off_out_ptr 预检报 EFAULT 且不丢管道字节。
+    let mut big_p = [0i32; 2];
+    assert_eq!(call(59, big_p.as_mut_ptr() as usize, 0, 0), 0);
+    assert_eq!(call(25, big_p[1] as usize, 1031, 8192), 8192);
+    let big_fd = open_at(AT_FDCWD, b"/tmp/sp_big\0", 0o100 | 0o1000 | 2, 0o600);
+    assert!(big_fd >= 0);
+    let big_src = [0x5au8; 8192];
+    assert_eq!(write(big_p[1] as usize, &big_src), 8192);
+    let ro_page = syscall(222, [0, 4096, 1, 0x22, usize::MAX, 0]); // PROT_READ | MAP_PRIVATE | MAP_ANON
+    assert!(ro_page > 0);
+    assert_eq!(
+        call6(
+            76,
+            [
+                big_p[0] as usize,
+                0,
+                big_fd as usize,
+                ro_page as usize,
+                8192,
+                0
+            ]
+        ),
+        -14
+    ); // EFAULT on read-only off_out_ptr without consuming pipe
+    assert_eq!(call(215, ro_page as usize, 4096, 0), 0);
+    let mut big_off = 0i64;
+    assert_eq!(
+        call6(
+            76,
+            [
+                big_p[0] as usize,
+                0,
+                big_fd as usize,
+                (&mut big_off as *mut i64) as usize,
+                8192,
+                0,
+            ]
+        ),
+        8192
+    );
+    assert_eq!(big_off, 8192);
+    let mut big_back = [0u8; 8192];
+    assert_eq!(read(big_fd as usize, &mut big_back), 8192);
+    assert_eq!(big_back, big_src);
+    assert_eq!(call(57, big_fd as usize, 0, 0), 0);
+    assert_eq!(call(35, AT_FDCWD, b"/tmp/sp_big\0".as_ptr() as usize, 0), 0);
+    assert_eq!(call(57, big_p[0] as usize, 0, 0), 0);
+    assert_eq!(call(57, big_p[1] as usize, 0, 0), 0);
+
+    write(1, b"user: proc/file/pipe primitives ok\n");
 }
 
 fn check_lazy_anon_mmap() {

@@ -176,10 +176,13 @@ fn pair(ticks: u64, scale: u64, hz: u64) -> [u8; 16] {
 impl Task {
     pub(super) fn ignores(&self, sig: usize) -> bool {
         let handler = self.signal_action(sig).handler;
+        if self.tgid == 1 && handler == 0 {
+            return true;
+        }
         handler == 1 || handler == 0 && matches!(sig, 17 | 18 | 23 | 28)
     }
     pub(super) fn is_default_stop(&self, sig: usize) -> bool {
-        (19..=22).contains(&sig) && self.signal_action(sig).handler == 0
+        self.tgid != 1 && (19..=22).contains(&sig) && self.signal_action(sig).handler == 0
     }
     pub(super) fn discard_signal(&mut self, sig: usize) {
         self.pending.discard(sig);
@@ -355,7 +358,11 @@ impl Task {
             .next_signal()
             .is_some_and(|s| self.signal_action(s).flags & abi::SA_RESTART != 0);
         match wait {
-            Wait::Child(_) | Wait::Read(_) | Wait::FileLock { .. } if restart => return,
+            Wait::Child(_) | Wait::Read(_) | Wait::PipeWrite(_) | Wait::FileLock { .. }
+                if restart =>
+            {
+                return;
+            }
             Wait::Futex(f) if restart && f.deadline.is_none() => return,
             Wait::Pending(Pending::Write(w)) if w.written() > 0 => {
                 self.finish(w.written() as isize);

@@ -155,11 +155,38 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
         self.inner.lock().truncate(ino_u32(ino)?, size)
     }
 
+    fn fallocate(&self, ino: u64, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
+        self.inner
+            .lock()
+            .fallocate(ino_u32(ino)?, mode, offset, len)
+    }
+
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
         let st = self
             .inner
             .lock()
             .create_file(ino_u32(parent)?, name, mode)?;
+        Ok(map_stat(self.dev_id, st))
+    }
+
+    fn create_special(
+        &self,
+        parent: u64,
+        name: &str,
+        kind: NodeKind,
+        mode: u16,
+    ) -> Result<Metadata, FsError> {
+        let ext4_kind = match kind {
+            NodeKind::Fifo => Ext4NodeKind::Fifo,
+            NodeKind::Socket => Ext4NodeKind::Socket,
+            NodeKind::CharDevice => Ext4NodeKind::CharDevice,
+            NodeKind::BlockDevice => Ext4NodeKind::BlockDevice,
+            _ => return Err(FsError::InvalidInput),
+        };
+        let st = self
+            .inner
+            .lock()
+            .create_special(ino_u32(parent)?, name, ext4_kind, mode)?;
         Ok(map_stat(self.dev_id, st))
     }
 

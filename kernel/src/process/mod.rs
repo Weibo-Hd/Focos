@@ -361,6 +361,7 @@ enum Wait {
     Read(usize),
     /// 阻塞 connect：等握手定下来（成功或失败）。
     Connect(usize),
+    PipeWrite(usize),
     SyslogRead(usize, usize),
     Pending(Pending),
     Child(ChildWait),
@@ -573,6 +574,10 @@ impl Scheduler {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
                     Wait::Connect(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.connect_settled()),
+                    Wait::PipeWrite(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|f| matches!(f.pipe_space(), Some(Ok(0)))),
                     Wait::SyslogRead(buf, len) => {
                         if crate::klog::size_unread() == 0 {
                             false

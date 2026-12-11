@@ -7,10 +7,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use rsext4::{
-    BlockIo, Clock, DeviceCapabilities, DeviceGeometry, DirectoryCursor, DirectoryEntryType, Ext4,
-    Ext4Error, Ext4Result, Ext4Timestamp, FileName, FilePermissions, InodeInfo, InodeNumber,
-    MkfsOptions, MountOptions, MountServices, MountedServices, MutationContext, NoopObserver,
-    RenameOptions, SectorId, UnlinkOutcome,
+    BlockIo, Clock, DeviceCapabilities, DeviceGeometry, DeviceNumber, DirectoryCursor,
+    DirectoryEntryType, Ext4, Ext4Error, Ext4Result, Ext4Timestamp, FileName, FilePermissions,
+    InodeInfo, InodeNumber, MkfsOptions, MountOptions, MountServices, MountedServices,
+    MutationContext, NoopObserver, PreallocationOptions, RangeOperation, RenameOptions, SectorId,
+    SpecialInodeKind, UnlinkOutcome,
 };
 use rsext4::{InodeMetadataUpdate, endian::DiskFormat, superblock::Ext4Superblock};
 
@@ -535,6 +536,20 @@ impl<D: BlockDevice> Ext4Fs<D> {
         self.restore_setid_mode(ino, mode)
     }
 
+    pub fn fallocate(&mut self, ino: u32, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
+        const FALLOC_FL_KEEP_SIZE: u32 = 1;
+        const FALLOC_FL_PUNCH_HOLE: u32 = 2;
+        let num = inode_num(ino)?;
+        let saved_mode = self.inner.inode(num)?.mode & 0o7777;
+        let op = match mode {
+            0 => RangeOperation::Allocate(PreallocationOptions::EXTEND_SIZE),
+            m if m == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) => RangeOperation::PunchHole,
+            _ => return Err(FsError::Unsupported),
+        };
+        self.inner.operate_inode_range(num, offset, len, op)?;
+        self.restore_setid_mode(ino, saved_mode)
+    }
+
     // rsext4 修改内容时按自身规则清除 set-ID 位。恢复后由 VFS 按调用者凭据决定。
     fn restore_setid_mode(&mut self, ino: u32, mode: u16) -> Result<(), FsError> {
         if mode & 0o6000 != 0 && self.inner.inode(inode_num(ino)?)?.mode & 0o7777 != mode {
@@ -551,6 +566,32 @@ impl<D: BlockDevice> Ext4Fs<D> {
             inode_num(parent)?,
             fname,
             perms,
+        )?;
+        Ok(info.into())
+    }
+
+    pub fn create_special(
+        &mut self,
+        parent: u32,
+        name: &str,
+        kind: Ext4NodeKind,
+        mode: u16,
+    ) -> Result<Ext4Stat, FsError> {
+        let fname = FileName::new(name.as_bytes())?;
+        let perms = FilePermissions::new(mode & 0o7777)?;
+        let special = match kind {
+            Ext4NodeKind::Fifo => SpecialInodeKind::Fifo,
+            Ext4NodeKind::Socket => SpecialInodeKind::Socket,
+            Ext4NodeKind::CharDevice => SpecialInodeKind::CharacterDevice(DeviceNumber::ZERO),
+            Ext4NodeKind::BlockDevice => SpecialInodeKind::BlockDevice(DeviceNumber::ZERO),
+            _ => return Err(FsError::InvalidInput),
+        };
+        let info = self.inner.create_special_inode(
+            default_mutation_ctx(),
+            inode_num(parent)?,
+            fname,
+            perms,
+            special,
         )?;
         Ok(info.into())
     }

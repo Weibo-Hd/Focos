@@ -234,6 +234,16 @@ impl OpenFileDescription {
         self.mount.fs.write_at(self.ino, offset, data)
     }
 
+    pub fn fallocate(&self, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
+        if !self.writable() {
+            return Err(FsError::BadFd);
+        }
+        if self.kind.writes_filesystem_data() {
+            self.mount.check_writable()?;
+        }
+        self.mount.fs.fallocate(self.ino, mode, offset, len)
+    }
+
     pub fn ino(&self) -> u64 {
         self.ino
     }

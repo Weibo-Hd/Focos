@@ -16,10 +16,12 @@ pub const NONBLOCK: usize = 0x800;
 pub(super) const O_PATH: usize = 0x200000;
 pub(super) const FD_LIMIT: usize = 1024;
 pub const PIPE_BUF: usize = 4096;
+const PIPE_MAX_SZ: usize = 1024 * 1024;
 
 struct Pipe {
     ino: u64,
     bytes: VecDeque<u8>,
+    capacity: usize,
     reader: bool,
     writer: bool,
 }
@@ -105,7 +107,7 @@ impl OpenFile {
         };
         let p = pipe.borrow();
         Some(if p.reader {
-            Ok(PIPE_BUF - p.bytes.len())
+            Ok(p.capacity.saturating_sub(p.bytes.len()))
         } else {
             Err(EPIPE)
         })
@@ -128,7 +130,7 @@ impl OpenFile {
             }
             Kind::WritePipe(pipe) => {
                 let p = pipe.borrow();
-                (if p.bytes.len() < PIPE_BUF { write } else { 0 })
+                (if p.bytes.len() < p.capacity { write } else { 0 })
                     | (if p.reader { 0 } else { ERR })
             }
             Kind::SocketPair { rx, tx } => {
@@ -136,7 +138,7 @@ impl OpenFile {
                 let t = tx.borrow();
                 (if r.bytes.is_empty() { 0 } else { read })
                     | (if r.writer { 0 } else { HUP })
-                    | (if t.bytes.len() < PIPE_BUF { write } else { 0 })
+                    | (if t.bytes.len() < t.capacity { write } else { 0 })
                     | (if t.reader { 0 } else { ERR })
             }
             Kind::PathOnly(_) => 0,
@@ -177,6 +179,79 @@ impl OpenFile {
         };
         Some(pipe.borrow().bytes.len())
     }
+    pub fn is_pipe(&self) -> bool {
+        matches!(self.kind, Kind::ReadPipe(_) | Kind::WritePipe(_))
+    }
+    pub fn is_write_pipe(&self) -> bool {
+        matches!(self.kind, Kind::WritePipe(_))
+    }
+    pub fn same_pipe(&self, other: &Self) -> bool {
+        let ptr = |k: &Kind| match k {
+            Kind::ReadPipe(p) | Kind::WritePipe(p) => Some(Rc::as_ptr(p)),
+            _ => None,
+        };
+        matches!((ptr(&self.kind), ptr(&other.kind)), (Some(a), Some(b)) if a == b)
+    }
+    pub fn tee_to(&self, dst: &Self, len: usize) -> Result<usize> {
+        let Kind::ReadPipe(src_p) = &self.kind else {
+            return Err(EINVAL);
+        };
+        let Kind::WritePipe(dst_p) = &dst.kind else {
+            return Err(EINVAL);
+        };
+        if Rc::ptr_eq(src_p, dst_p) {
+            return Err(EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let src = src_p.borrow();
+        let mut out = dst_p.borrow_mut();
+        if !out.reader {
+            return Err(EPIPE);
+        }
+        if src.bytes.is_empty() {
+            return if src.writer { Err(EAGAIN) } else { Ok(0) };
+        }
+        let space = out.capacity.saturating_sub(out.bytes.len());
+        if space == 0 {
+            return Err(EAGAIN);
+        }
+        let n = len.min(src.bytes.len()).min(space);
+        for &b in src.bytes.iter().take(n) {
+            out.bytes.push_back(b);
+        }
+        Ok(n)
+    }
+    /// 非破坏性查看管道头部字节（用于 `splice(pipe -> file)` 避免写失败丢字节）。
+    pub fn pipe_peek(&self, dst: &mut [u8]) -> Result<usize> {
+        let pipe = match &self.kind {
+            Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => p,
+            _ => return Err(EBADF),
+        };
+        let p = pipe.borrow();
+        if p.bytes.is_empty() && p.writer && !dst.is_empty() {
+            return Err(EAGAIN);
+        }
+        let n = dst.len().min(p.bytes.len());
+        for (out, &byte) in dst[..n].iter_mut().zip(p.bytes.iter()) {
+            *out = byte;
+        }
+        Ok(n)
+    }
+    /// 消费管道头部已成功写出的字节。
+    pub fn pipe_consume(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let pipe = match &self.kind {
+            Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => p,
+            _ => return,
+        };
+        let mut p = pipe.borrow_mut();
+        let n = count.min(p.bytes.len());
+        p.bytes.drain(..n);
+    }
     pub fn read_ready(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => !f.readable() || f.console_io().is_none_or(|c| c.read_ready()),
@@ -216,7 +291,7 @@ impl OpenFile {
                 if !p.reader && !data.is_empty() {
                     return Err(EPIPE);
                 }
-                let n = (PIPE_BUF - p.bytes.len()).min(data.len());
+                let n = p.capacity.saturating_sub(p.bytes.len()).min(data.len());
                 if n == 0 && !data.is_empty() {
                     return Err(EAGAIN);
                 }
@@ -236,6 +311,22 @@ impl OpenFile {
             0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| EINVAL)?),
             1 => SeekFrom::Current(offset),
             2 => SeekFrom::End(offset),
+            3 | 4 => {
+                let st = f.stat().map_err(FsError::to_errno)?;
+                if f.console_io().is_some() || matches!(st.kind, NodeKind::Fifo | NodeKind::Socket)
+                {
+                    return Err(ESPIPE);
+                }
+                if st.kind == NodeKind::Directory {
+                    return Err(EINVAL);
+                }
+                let off = u64::try_from(offset).map_err(|_| ENXIO)?;
+                if off >= st.size {
+                    return Err(ENXIO);
+                }
+                let target = if whence == 3 { off } else { st.size };
+                return Ok(f.seek(SeekFrom::Start(target)).map_err(FsError::to_errno)? as usize);
+            }
             _ => return Err(EINVAL),
         };
         Ok(f.seek(pos).map_err(FsError::to_errno)? as usize)
@@ -401,7 +492,7 @@ impl Fds {
             .dup3(old, new, flags != 0)
             .map_err(FsError::to_errno)
     }
-    pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize) -> Result<usize> {
+    pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize, euid: u32) -> Result<usize> {
         let file = self.get(fd)?;
         match cmd {
             0 | 1030 => self.dup_from(fd, arg, cmd == 1030),
@@ -423,6 +514,43 @@ impl Fds {
                 file.set_flags(arg);
                 Ok(0)
             }
+            1031 => {
+                // F_SETPIPE_SZ：非管道返回 EBADF，按不小于单页的 2 的幂向上取整，仅非 root 受 pipe-max-size 限制。
+                let pipe = match &file.kind {
+                    Kind::ReadPipe(p) | Kind::WritePipe(p) => p,
+                    _ => return Err(EBADF),
+                };
+                let raw = arg as i32;
+                if raw < 0 {
+                    return Err(EINVAL);
+                }
+                let target = (raw as usize)
+                    .max(PIPE_BUF)
+                    .checked_next_power_of_two()
+                    .filter(|&v| v <= (1usize << 31))
+                    .ok_or(EINVAL)?;
+                if euid != 0 && target > PIPE_MAX_SZ {
+                    return Err(EPERM);
+                }
+                let mut p = pipe.borrow_mut();
+                if target < p.bytes.len() {
+                    return Err(EBUSY);
+                }
+                if target > p.bytes.capacity() {
+                    let additional = target - p.bytes.len();
+                    p.bytes.try_reserve(additional).map_err(|_| ENOMEM)?;
+                }
+                p.capacity = target;
+                Ok(target)
+            }
+            1032 => {
+                // F_GETPIPE_SZ
+                let pipe = match &file.kind {
+                    Kind::ReadPipe(p) | Kind::WritePipe(p) => p,
+                    _ => return Err(EBADF),
+                };
+                Ok(pipe.borrow().capacity)
+            }
             _ => Err(EINVAL),
         }
     }
@@ -435,6 +563,7 @@ impl Fds {
         let shared = Rc::new(RefCell::new(Pipe {
             ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             bytes,
+            capacity: PIPE_BUF,
             reader: true,
             writer: true,
         }));
@@ -465,6 +594,7 @@ impl Fds {
             Ok(Rc::new(RefCell::new(Pipe {
                 ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
                 bytes,
+                capacity: PIPE_BUF,
                 reader: true,
                 writer: true,
             })))

@@ -1138,7 +1138,7 @@ impl Memory {
         }
         let end = addr
             .checked_add(len)
-            .filter(|v| *v <= USER_END)
+            .filter(|v| *v <= SIGNAL_RETURN)
             .ok_or(ENOMEM)?;
         let start = addr & !(PAGE_SIZE - 1);
         let end_aligned = end.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
@@ -1146,6 +1146,54 @@ impl Memory {
             return Err(ENOMEM);
         }
         Ok(())
+    }
+
+    /// 将 `[addr, addr + len)` 内非 `PROT_NONE` 的未触碰匿名页提前落入物理页帧，供 `MADV_WILLNEED` 使用。
+    pub fn populate_anon(&self, addr: usize, len: usize) -> Result<()> {
+        self.check_mapped(addr, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr + len;
+        let first = addr / PAGE_SIZE;
+        let last = end.div_ceil(PAGE_SIZE);
+        for n in first..last {
+            let vpn = VirtPageNum(n);
+            if self.anon_flags(vpn).is_some_and(|f| !f.is_empty()) {
+                let _ = self.materialize_anon_page(vpn, Flags::empty())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 按 Linux `mincore(2)` 语义报告 `[addr, addr + len)` 中每页是否已常驻物理页帧。
+    pub fn mincore(&self, addr: usize, len: usize, vec_ptr: usize) -> Result<()> {
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(EINVAL);
+        }
+        let end = addr
+            .checked_add(len)
+            .filter(|v| *v <= SIGNAL_RETURN)
+            .ok_or(ENOMEM)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let end_aligned = end.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
+        if !self.is_range_covered(addr, end_aligned) {
+            return Err(ENOMEM);
+        }
+        let count = (end_aligned - addr) / PAGE_SIZE;
+        let mut out = Vec::new();
+        out.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        let pages = self.pages.borrow();
+        let first = addr / PAGE_SIZE;
+        for i in 0..count {
+            let vpn = VirtPageNum(first + i);
+            let resident = pages.get(&vpn).is_some_and(|p| p.frame.present());
+            out.push(u8::from(resident));
+        }
+        drop(pages);
+        self.write(vec_ptr, &out)
     }
 
     pub fn finish_relocation(&mut self, address: usize) -> bool {

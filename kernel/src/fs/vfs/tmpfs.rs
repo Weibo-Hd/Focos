@@ -28,6 +28,7 @@ enum TmpData {
         entries: BTreeMap<String, u64>,
     },
     Symlink(String),
+    Special(NodeKind),
 }
 
 struct TmpNode {
@@ -48,13 +49,14 @@ impl TmpNode {
             TmpData::File { .. } => NodeKind::RegularFile,
             TmpData::Dir { .. } => NodeKind::Directory,
             TmpData::Symlink(_) => NodeKind::Symlink,
+            TmpData::Special(kind) => kind,
         }
     }
 
     fn size(&self) -> u64 {
         match &self.data {
             TmpData::File { size, .. } => *size,
-            TmpData::Dir { .. } => 0,
+            TmpData::Dir { .. } | TmpData::Special(_) => 0,
             TmpData::Symlink(target) => target.len() as u64,
         }
     }
@@ -495,6 +497,128 @@ impl Filesystem for TmpFs {
         Ok(())
     }
 
+    fn fallocate(&self, ino: u64, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
+        const FALLOC_FL_KEEP_SIZE: u32 = 1;
+        const FALLOC_FL_PUNCH_HOLE: u32 = 2;
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let end = offset.checked_add(len).ok_or(FsError::FileTooLarge)?;
+        if end > i64::MAX as u64 {
+            return Err(FsError::FileTooLarge);
+        }
+        let mut inner = self.inner.lock();
+        let now = inner.now_sec();
+        match mode {
+            0 => {
+                // 两阶段预分配缺失页并校验配额，确保 st_blocks 真实增长且失败无部分污染。
+                let first_page = offset / PAGE_BYTES as u64;
+                let last_page = end.div_ceil(PAGE_BYTES as u64);
+                let mut missing = Vec::new();
+                {
+                    let node = inner.node(ino)?;
+                    let TmpData::File { pages, .. } = &node.data else {
+                        return Err(match node.kind() {
+                            NodeKind::Directory => FsError::IsADirectory,
+                            _ => FsError::InvalidInput,
+                        });
+                    };
+                    for page_idx in first_page..last_page {
+                        if !pages.contains_key(&page_idx) {
+                            missing.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+                            missing.push(page_idx);
+                        }
+                    }
+                }
+                if inner
+                    .used_pages
+                    .checked_add(missing.len())
+                    .is_none_or(|n| n > MAX_PAGES)
+                {
+                    return Err(FsError::NoSpace);
+                }
+                let mut staged: Vec<(u64, Box<[u8; PAGE_BYTES]>)> = Vec::new();
+                staged
+                    .try_reserve_exact(missing.len())
+                    .map_err(|_| FsError::NoSpace)?;
+                for page_idx in missing {
+                    let mut raw = Vec::new();
+                    raw.try_reserve_exact(PAGE_BYTES)
+                        .map_err(|_| FsError::NoSpace)?;
+                    raw.resize(PAGE_BYTES, 0);
+                    let boxed: Box<[u8; PAGE_BYTES]> = raw
+                        .into_boxed_slice()
+                        .try_into()
+                        .map_err(|_| FsError::NoSpace)?;
+                    staged.push((page_idx, boxed));
+                }
+                let added = staged.len();
+                let node = inner.node_mut(ino)?;
+                if let TmpData::File { size, pages } = &mut node.data {
+                    for (page_idx, buf) in staged {
+                        pages.insert(page_idx, buf);
+                    }
+                    if end > *size {
+                        *size = end;
+                    }
+                }
+                node.mtime = now;
+                node.ctime = now;
+                inner.used_pages += added;
+                Ok(())
+            }
+            m if m == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) => {
+                let mut freed = 0usize;
+                let node = inner.node_mut(ino)?;
+                let TmpData::File { size, pages } = &mut node.data else {
+                    return Err(match node.kind() {
+                        NodeKind::Directory => FsError::IsADirectory,
+                        _ => FsError::InvalidInput,
+                    });
+                };
+                let hole_end = end.min(*size);
+                if offset < hole_end {
+                    let first_page = offset / PAGE_BYTES as u64;
+                    let last_page = (hole_end - 1) / PAGE_BYTES as u64;
+                    let start_in = (offset % PAGE_BYTES as u64) as usize;
+                    let end_in = ((hole_end - 1) % PAGE_BYTES as u64) as usize + 1;
+                    if first_page == last_page {
+                        if start_in == 0 && end_in == PAGE_BYTES {
+                            if pages.remove(&first_page).is_some() {
+                                freed += 1;
+                            }
+                        } else if let Some(page) = pages.get_mut(&first_page) {
+                            page[start_in..end_in].fill(0);
+                        }
+                    } else {
+                        if start_in == 0 {
+                            if pages.remove(&first_page).is_some() {
+                                freed += 1;
+                            }
+                        } else if let Some(page) = pages.get_mut(&first_page) {
+                            page[start_in..].fill(0);
+                        }
+                        if end_in == PAGE_BYTES {
+                            if pages.remove(&last_page).is_some() {
+                                freed += 1;
+                            }
+                        } else if let Some(page) = pages.get_mut(&last_page) {
+                            page[..end_in].fill(0);
+                        }
+                        let before = pages.len();
+                        pages.retain(|&idx, _| idx <= first_page || idx >= last_page);
+                        freed += before - pages.len();
+                    }
+                    node.mtime = now;
+                    node.ctime = now;
+                }
+                inner.used_pages = inner.used_pages.saturating_sub(freed);
+                Ok(())
+            }
+            _ => Err(FsError::Unsupported),
+        }
+    }
+
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
@@ -529,6 +653,62 @@ impl Filesystem for TmpFs {
                 size: 0,
                 pages: BTreeMap::new(),
             },
+        };
+        let meta = node.metadata(inner.dev);
+        inner.nodes.insert(ino, node);
+        if let TmpData::Dir { entries, .. } = &mut inner.node_mut(parent)?.data {
+            entries.insert(name.to_string(), ino);
+        }
+        let dir = inner.node_mut(parent)?;
+        dir.mtime = now;
+        dir.ctime = now;
+        Ok(meta)
+    }
+
+    fn create_special(
+        &self,
+        parent: u64,
+        name: &str,
+        kind: NodeKind,
+        mode: u16,
+    ) -> Result<Metadata, FsError> {
+        if self.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let type_bits = match kind {
+            NodeKind::Fifo => 0o010000,
+            NodeKind::CharDevice => 0o020000,
+            NodeKind::BlockDevice => 0o060000,
+            NodeKind::Socket => 0o140000,
+            _ => return Err(FsError::InvalidInput),
+        };
+        validate_name(name)?;
+        let mut inner = self.inner.lock();
+        if inner.nodes.len() >= MAX_INODES {
+            return Err(FsError::NoSpace);
+        }
+        let now = inner.now_sec();
+        let ino = inner.next_ino;
+        {
+            let dir = inner.node(parent)?;
+            let TmpData::Dir { entries, .. } = &dir.data else {
+                return Err(FsError::NotADirectory);
+            };
+            if entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        inner.next_ino += 1;
+        let node = TmpNode {
+            ino,
+            mode: type_bits | (mode & 0o7777),
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            data: TmpData::Special(kind),
         };
         let meta = node.metadata(inner.dev);
         inner.nodes.insert(ino, node);

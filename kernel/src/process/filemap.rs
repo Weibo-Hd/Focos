@@ -192,6 +192,27 @@ impl FileMappings {
         }
     }
 
+    /// 将 `[start, end)` 内已映射的共享文件页清零（无共享映射时 O(log M) 直接返回）。
+    pub fn zero_range(&self, file: &OpenFileDescription, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let id = file.identity();
+        let page_start = start & !(PAGE_SIZE as u64 - 1);
+        for ((_, at), page) in self.pages.borrow().range((id, page_start)..(id, end)) {
+            let lo = start.max(*at);
+            let hi = end.min(at.saturating_add(PAGE_SIZE as u64));
+            if hi > lo {
+                let dst = (lo - at) as usize..(hi - at) as usize;
+                // SAFETY: 单 hart，用户此时未执行，清零已映射共享页对应区间。
+                unsafe {
+                    page.frame.ppn.as_bytes_mut()[dst.clone()].fill(0);
+                }
+                page.state.borrow_mut().clean_bytes()[dst].fill(0);
+            }
+        }
+    }
+
     pub fn truncated(&self, file: &OpenFileDescription, size: u64) {
         let id = file.identity();
         for ((_, at), page) in self.pages.borrow().range((id, 0)..=(id, u64::MAX)) {
