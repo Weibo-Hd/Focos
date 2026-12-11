@@ -55,8 +55,12 @@ impl ConsoleIo for NullConsole {
 /// glibc 的 `daemon()` 会打开 `/dev/null` 再 `fstat` 比对 `st_rdev == makedev(1, 3)`，
 /// 对不上就返回 `ENODEV`，所以这里必须给真实设备号。
 fn dev_rdev(ino: u64) -> u64 {
-    const fn make(major: u64, minor: u64) -> u64 {
-        ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & !0xff) << 12)
+    /// 完整的 64 位 `gnu_dev_makedev`：major 的高位落在 32 位以上，
+    /// minor 超过 8 位的部分从第 12 位起，编码必须和 `dev_major`/`dev_minor` 对称。
+    const fn make(major: u32, minor: u32) -> u64 {
+        let major = major as u64;
+        let minor = minor as u64;
+        (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12) | ((major & !0xfff) << 32)
     }
     match ino {
         DEV_NULL_INO => make(1, 3),
@@ -65,13 +69,15 @@ fn dev_rdev(ino: u64) -> u64 {
         DEV_URANDOM_INO => make(1, 9),
         DEV_CONSOLE_INO => make(5, 1),
         DEV_TTY_INO => make(5, 0),
+        // `/dev/loop-control` 是 Linux 标准的 10:237 字符设备。
+        DEV_LOOP_CTL_INO => make(10, 237),
         DEV_RTC_INO => make(10, 135),
         // 块设备按槽位区分：主设备号 2（virtio-blk），次设备号是槽位偏移。
         ino if (DEV_BLOCK_INO_BASE..DEV_LOOP_INO_BASE).contains(&ino) => {
-            make(2, ino - DEV_BLOCK_INO_BASE)
+            make(2, (ino - DEV_BLOCK_INO_BASE) as u32)
         }
         // loop 设备主设备号 7，次设备号从 0 起。
-        ino if ino >= DEV_LOOP_INO_BASE => make(7, ino - DEV_LOOP_INO_BASE),
+        ino if ino >= DEV_LOOP_INO_BASE => make(7, (ino - DEV_LOOP_INO_BASE) as u32),
         _ => 0,
     }
 }
