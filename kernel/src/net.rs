@@ -1451,12 +1451,16 @@ mod tests {
             udp_target(&wild, from, IpAddress::v4(127, 0, 0, 7)),
             Some(0)
         );
-        // v6 通配监听要能收 v4 报文（原版 iperf 的双栈行为）。
+        // 正例：v6 通配监听要能收 v4 报文（原版 iperf 的双栈行为）。
         let dual = [member(IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 0), true, 10)];
         assert_eq!(
             udp_target(&dual, from, IpAddress::v4(127, 0, 0, 1)),
             Some(0)
         );
+        // 负例：v4 通配收到 IPv6 的源和目的地址，必须返回 None。
+        let v4_wild = [member(IpAddress::v4(0, 0, 0, 0), true, 2)];
+        let from_v6 = IpEndpoint::new(v6, 40002);
+        assert_eq!(udp_target(&v4_wild, from_v6, v6), None);
     }
 
     /// 待接受判定：握手中的不算建好，已建立和收到 FIN 的算建好。
