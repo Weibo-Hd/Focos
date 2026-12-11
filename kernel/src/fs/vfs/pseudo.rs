@@ -72,9 +72,12 @@ fn dev_rdev(ino: u64) -> u64 {
         // `/dev/loop-control` 是 Linux 标准的 10:237 字符设备。
         DEV_LOOP_CTL_INO => make(10, 237),
         DEV_RTC_INO => make(10, 135),
-        // 块设备按槽位区分：主设备号 2（virtio-blk），次设备号是槽位偏移。
+        // 块设备按槽位区分。主设备号 254 来自 Linux 的动态块设备主号
+        // （`register_blkdev(0, ...)` 分配，virtio-blk 在常见发行版上就是 254），
+        // 不是软盘用的 2；本项目没有自定义分配，沿用这个取值并记在此处。
+        // 次设备号直接用槽位序号，槽位在注册顺序里固定，所以设备号稳定可区分。
         ino if (DEV_BLOCK_INO_BASE..DEV_LOOP_INO_BASE).contains(&ino) => {
-            make(2, (ino - DEV_BLOCK_INO_BASE) as u32)
+            make(254, (ino - DEV_BLOCK_INO_BASE) as u32)
         }
         // loop 设备主设备号 7，次设备号从 0 起。
         ino if ino >= DEV_LOOP_INO_BASE => make(7, (ino - DEV_LOOP_INO_BASE) as u32),

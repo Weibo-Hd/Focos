@@ -1754,3 +1754,92 @@ fn stat_and_statx_agree_on_rdev() {
         assert_eq!(at(&extended, 132), minor, "{name}: stx_rdev_minor");
     }
 }
+
+/// 走真实 DevFs 的 lookup/metadata，核对设备号与 stat/statx 的一致性。
+#[test]
+fn devfs_device_numbers_come_from_real_lookup() {
+    use crate::block::BlockError;
+    use crate::fs::{stat_bytes, statx_bytes};
+
+    struct ZeroDev;
+    impl crate::block::SharedBlockDevice for ZeroDev {
+        fn read_only(&self) -> bool {
+            false
+        }
+        fn block_count(&self) -> u64 {
+            8
+        }
+        fn read_block(&self, _block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+            buffer.fill(0);
+            Ok(())
+        }
+        fn write_block(&self, _block: u64, _buffer: &[u8]) -> Result<(), BlockError> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            Ok(())
+        }
+    }
+
+    let (vfs, root_fs) = make_ext4_vfs();
+    let dev_fs = Arc::new(DevFs::with_block_devices(
+        Arc::new(NullConsole),
+        vec![
+            ("vda".into(), Arc::new(ZeroDev)),
+            ("vda2".into(), Arc::new(ZeroDev)),
+        ],
+    ));
+    vfs.mount("/dev", dev_fs.clone()).unwrap();
+
+    // loop0：先挂一个空镜像，DevFs 的 lookup 才会认这个名字。
+    let backing = vfs
+        .open(
+            "/",
+            "/backing.img",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o600,
+        )
+        .unwrap();
+    backing.truncate(4096).unwrap();
+    {
+        let ctl = crate::fs::Filesystem::loop_control(dev_fs.as_ref(), 9).unwrap();
+        let nr = ctl.ctl_get_free(|_, _| false).unwrap();
+        let loop_dev = ctl.get(nr).unwrap();
+        loop_dev
+            .configure(
+                backing,
+                false,
+                false,
+                "/backing.img",
+                &crate::fs::LoopConfig::default(),
+            )
+            .unwrap();
+    }
+
+    let at = |data: &[u8], offset: usize| {
+        u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+    };
+    for (path, major, minor, mode) in [
+        ("/dev/tty", 5u32, 0u32, 0o020666u16),
+        ("/dev/console", 5, 1, 0o020620),
+        ("/dev/loop-control", 10, 237, 0o020660),
+        ("/dev/loop0", 7, 0, 0o060660),
+        ("/dev/vda", 254, 0, 0o060660),
+        ("/dev/vda2", 254, 1, 0o060660),
+    ] {
+        let meta = vfs.stat("/", path, false).unwrap();
+        assert_eq!(meta.mode, mode, "{path}: 权限");
+        let legacy = stat_bytes(&meta);
+        let extended = statx_bytes(&meta);
+        assert_eq!(at(&extended, 128), major, "{path}: statx 主设备号");
+        assert_eq!(at(&extended, 132), minor, "{path}: statx 次设备号");
+        let rdev = u64::from_le_bytes(legacy[32..40].try_into().unwrap());
+        // stat 的 st_rdev 用的是同一套编码，解码后必须和 statx 一致。
+        assert_eq!(crate::fs::dev_major(rdev), major, "{path}: stat 主设备号");
+        assert_eq!(crate::fs::dev_minor(rdev), minor, "{path}: stat 次设备号");
+    }
+
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}

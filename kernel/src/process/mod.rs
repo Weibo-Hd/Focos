@@ -363,7 +363,9 @@ impl Wait {
             Self::SemOp(s) => s.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             // socket 的数据靠协议栈轮询到达，时钟 tick 会重新检查，算作有效唤醒源。
-            Self::Read(fd) | Self::Connect(fd) => fds.get(*fd).is_ok_and(|f| f.has_external_wakeup()),
+            Self::Read(fd) | Self::Connect(fd) => {
+                fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
+            }
             Self::Pending(Pending::FdRead(read)) => read.external_wakeup(),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
             Self::Pending(Pending::Epoll(epoll)) => epoll.external_wakeup(),

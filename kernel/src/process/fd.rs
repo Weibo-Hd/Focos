@@ -689,7 +689,9 @@ impl OpenFile {
     pub fn can_read(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.readable(),
-            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::TimerFd(_) | Kind::Socket(_) => true,
+            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::TimerFd(_) | Kind::Socket(_) => {
+                true
+            }
             Kind::EventFd(_) => matches!(self.flags() & 3, 0 | 2),
             Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::NonVfsPath(_) | Kind::Epoll(_) => false,
         }
