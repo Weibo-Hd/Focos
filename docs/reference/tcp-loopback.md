@@ -200,6 +200,16 @@ udp: conn B got two after close
 
 接收端仍会有丢包（约 60% 丢包率，发送端 11.9 MB / 接收 4.2 MB），原因是每轮轮询才搬一次数据、队列 32 条，追不上 1 Gbps 的发送速率。功能验收不受影响，吞吐优化留待后续。
 
+## 第 14 轮：接收侧最小修订（2026-12-11）
+
+按评审意见只改 `udp_target`，不拆共享端点：绑定到具体地址的候选必须地址族一致且命中本地目的地址；绑定通配地址的**保留双栈**（原版 iperf 的 v6 通配监听要能收 v4 报文）。匹配顺序仍是"已连接对端精确 → 具体地址的未连接 → 合格通配"，都不匹配就丢弃。
+
+单测覆盖：同一远端打给两个本地地址各归各的、地址族不符不投、通配兜底、v6 通配收 v4。
+
+验收：musl/glibc 原版 iperf 组各 **6/6 success**；UDP 定向用例（两条流交错不串、关一条后另一条继续）PASS；TCP 三套冒烟 PASS。
+
+**发送源地址仍是路由选择**，这一片没动，边界记录在下面。
+
 ## 第 13 轮：地址语义的尝试与回滚（2026-12-08）
 
 按评审要求补了两处语义：接收侧在 `udp_target` 里先按**地址族**和**本地目的地址**过滤（显式绑定必须命中，通配才兜底），再做已连接优先；发送侧尝试把端点按 `(绑定地址, 端口)` 拆开，让显式 bind 的源地址由底层 socket 自己保证。
@@ -219,3 +229,12 @@ udp: conn B got two after close
 `./netperf` 的 ELF 头是 `ELF64 / ET_DYN / RISC-V`，权限 `-rwxr-xr-x` 正常，但 exec 直接返回 ENOENT，shell 报 "not found"。这是动态可执行文件找不到 ELF 解释器的典型表现：镜像根目录没有 `/lib`，`iperf3` 是静态链接所以能跑，`netperf`/`netserver` 是动态链接。
 
 要跑起来得先有动态链接器（或给解释器路径做别名），属于独立的一块工作，不在这一轮改。
+
+第 14 轮补了 PT_INTERP 取证（`work/net-tcp/netperf-interp.log`）：
+
+| 二进制 | PT_INTERP |
+|---|---|
+| `/musl/netperf` | `/lib/ld-musl-riscv64-sf.so.1` |
+| `/glibc/netperf` | `/lib/ld-linux-riscv64-lp64d.so.1` |
+
+原盘根目录只有 `dev glibc lost+found musl proc sys tmp`，**没有 `/lib`**；`/musl/lib` 下只有 `libc.so` 和几个测试用 DSO，没有以加载器命名的文件。所以 execve 在解析解释器时返回 ENOENT，shell 报 "not found"——这就是首个可证实的路径缺口。iperf3 两套都是静态链接（无 PT_INTERP），所以不受影响。
