@@ -99,6 +99,8 @@ struct PendingConnection {
 }
 
 struct UdpState {
+    /// 创建时的地址族（AF_INET / AF_INET6），分发时用来过滤。
+    family: usize,
     /// 共享接收端点的端口；0 表示还没绑定。
     port: u16,
     /// 绑定的地址和端口，`getsockname` 与分发规则都要用。
@@ -148,6 +150,7 @@ fn udp_members(port: u16) -> Vec<UdpMember> {
             peer: state.peer,
             bound,
             any_addr: bound.is_none_or(|addr| addr.is_unspecified()),
+            family: state.family,
         });
     }
     members
@@ -433,9 +436,18 @@ impl Socket {
         }
     }
 
+    fn udp_with_family(family: usize) -> Self {
+        let socket = Self::udp();
+        if let Inner::Udp(state) = &mut *socket.inner.borrow_mut() {
+            state.family = family;
+        }
+        socket
+    }
+
     fn udp() -> Self {
         Self {
             inner: RefCell::new(Inner::Udp(UdpState {
+                family: 0,
                 port: 0,
                 local: None,
                 peer: None,
@@ -814,7 +826,7 @@ pub fn socket(domain: usize, sock_type: usize, protocol: usize) -> Result<Rc<Soc
         let socket = if kind == SOCK_STREAM {
             Socket::tcp(stack.sockets.add(new_tcp()), false, None)
         } else {
-            Socket::udp()
+            Socket::udp_with_family(domain)
         };
         let socket = Rc::new(socket);
         if kind != SOCK_STREAM {
@@ -1045,18 +1057,38 @@ fn udp_release(port: u16) {
 /// 2. 否则按绑定规则：绑定地址正好是报文目的地址的未连接 socket。
 /// 3. 再退到绑定通配地址的未连接 socket。
 fn udp_target(members: &[UdpMember], from: IpEndpoint, to: IpAddress) -> Option<usize> {
-    if let Some(index) = members.iter().position(|member| member.peer == Some(from)) {
-        return Some(index);
-    }
+    let family = match to {
+        IpAddress::Ipv4(_) => 2,
+        IpAddress::Ipv6(_) => 10,
+    };
+    // 先筛掉不合格的候选：
+    // - 绑定到具体地址的，地址族和目的地址都必须对上；
+    // - 绑定通配地址的保留双栈行为（原版 iperf 的 v6 通配监听要能收 v4 报文）。
+    let eligible = |member: &UdpMember| {
+        if member.any_addr {
+            true
+        } else {
+            member.family == family && member.bound == Some(to)
+        }
+    };
+    // 已连接且对端精确匹配的优先，但同样要过目的地址这一关。
     if let Some(index) = members
         .iter()
-        .position(|member| member.peer.is_none() && !member.any_addr && member.bound == Some(to))
+        .position(|member| eligible(member) && member.peer == Some(from))
     {
         return Some(index);
     }
+    // 再交给绑定到具体目的地址的未连接 socket。
+    if let Some(index) = members
+        .iter()
+        .position(|member| eligible(member) && member.peer.is_none() && !member.any_addr)
+    {
+        return Some(index);
+    }
+    // 最后是合格的未连接通配 socket。
     members
         .iter()
-        .position(|member| member.peer.is_none() && member.any_addr)
+        .position(|member| eligible(member) && member.peer.is_none())
 }
 
 /// 分发时用到的成员快照。
@@ -1065,6 +1097,7 @@ struct UdpMember {
     peer: Option<IpEndpoint>,
     bound: Option<IpAddress>,
     any_addr: bool,
+    family: usize,
 }
 
 /// 收一轮共享端点上的报文并分给各逻辑 socket。
@@ -1364,6 +1397,65 @@ mod tests {
             sockets.remove(handle);
         }
         assert!(admits(pending.len(), 1), "队列要能重新接客");
+    }
+
+    /// 分发：同一远端打给两个不同本地地址，必须各归各的。
+    #[test]
+    fn udp_dispatch_isolates_local_addresses() {
+        let one = IpAddress::v4(127, 0, 0, 1);
+        let two = IpAddress::v4(127, 0, 0, 2);
+        let peer = IpEndpoint::new(IpAddress::v4(127, 0, 0, 9), 40000);
+        let member = |bound: IpAddress| UdpMember {
+            socket: Weak::new(),
+            peer: Some(peer),
+            bound: Some(bound),
+            any_addr: false,
+            family: 2,
+        };
+        let members = [member(one), member(two)];
+        assert_eq!(udp_target(&members, peer, one), Some(0));
+        assert_eq!(udp_target(&members, peer, two), Some(1));
+        // 没人绑的本地地址：丢弃，不许串投。
+        assert_eq!(
+            udp_target(&members, peer, IpAddress::v4(127, 0, 0, 3)),
+            None
+        );
+    }
+
+    /// 地址族不符不能顶替；通配地址既是兜底，也保留双栈。
+    #[test]
+    fn udp_dispatch_checks_family_and_wildcard() {
+        let v4 = IpAddress::v4(127, 0, 0, 1);
+        let v6 = IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 1);
+        let from = IpEndpoint::new(v4, 40001);
+        let member = |bound: IpAddress, any_addr: bool, family: usize| UdpMember {
+            socket: Weak::new(),
+            peer: None,
+            bound: Some(bound),
+            any_addr,
+            family,
+        };
+        // 只有 v6 具体地址候选时，v4 报文不能投给它。
+        let only = [member(v6, false, 10)];
+        assert_eq!(udp_target(&only, from, v4), None);
+        // 具体地址优先于通配。
+        let both = [
+            member(IpAddress::v4(0, 0, 0, 0), true, 2),
+            member(v4, false, 2),
+        ];
+        assert_eq!(udp_target(&both, from, v4), Some(1));
+        // 通配兜底。
+        let wild = [member(IpAddress::v4(0, 0, 0, 0), true, 2)];
+        assert_eq!(
+            udp_target(&wild, from, IpAddress::v4(127, 0, 0, 7)),
+            Some(0)
+        );
+        // v6 通配监听要能收 v4 报文（原版 iperf 的双栈行为）。
+        let dual = [member(IpAddress::v6(0, 0, 0, 0, 0, 0, 0, 0), true, 10)];
+        assert_eq!(
+            udp_target(&dual, from, IpAddress::v4(127, 0, 0, 1)),
+            Some(0)
+        );
     }
 
     /// 待接受判定：握手中的不算建好，已建立和收到 FIN 的算建好。
