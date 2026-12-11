@@ -913,6 +913,9 @@ impl OpenFile {
             Kind::Node(f) => f.readable() && f.console_io().is_some(),
             Kind::TimerFd(t) => t.borrow_mut().deadline_ticks().is_some(),
             Kind::Epoll(e) => e.borrow().external_wakeup(depth, false),
+            // socket 的读写由协议栈轮询推进，算作有效外部唤醒源，
+            // 否则无超时的 select/poll/accept 会被判成死锁。
+            Kind::Socket(_) => true,
             _ => false,
         }
     }
